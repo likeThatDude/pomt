@@ -433,6 +433,11 @@ fn server_rejects_bad_arena_and_round_sizes() -> () {
 }
 
 #[test]
+fn server_rejects_arena_above_address_range() -> () {
+    assert!(ServerSession::new((1u64 << 32) + 4, READS, STEPS, SWEEP).is_err());
+}
+
+#[test]
 fn server_rejects_read_and_ref_counts_outside_limits() -> () {
     let refs = |first_refs: u32, second_refs: u32| SweepPlan {
         first_refs,

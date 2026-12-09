@@ -289,8 +289,7 @@ fn next_read_address(acc: &[u64; 8], block_count: u64) -> u64 {
     }
     x ^= x >> 29;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 32;
-    reduce_to_range(x, block_count)
+    ((x >> 32) * block_count) >> 32
 }
 
 #[inline(always)]
@@ -539,5 +538,54 @@ mod tests {
             mix_light(&mut guess, &swapped);
             assert_ne!(&guess[..32], &new[32..], "seed {seed_byte}");
         }
+    }
+
+    fn pseudo_random_acc(counter: &mut u64) -> [u64; 8] {
+        let mut acc = [0u64; 8];
+        for word in acc.iter_mut() {
+            *counter = counter.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *counter;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *word = z ^ (z >> 31);
+        }
+        acc
+    }
+
+    #[test]
+    fn read_address_is_in_range_uniform_and_sensitive_to_every_bit() -> () {
+        let mut counter = 1u64;
+        for block_count in [1u64, 3, 3000, (1 << 20) + 7, 1 << 32] {
+            for _ in 0..100_000 {
+                let acc = pseudo_random_acc(&mut counter);
+                assert!(next_read_address(&acc, block_count) < block_count, "block count {block_count}");
+            }
+        }
+
+        let mut bins = vec![0u64; 3000];
+        for _ in 0..300_000 {
+            bins[next_read_address(&pseudo_random_acc(&mut counter), 3000) as usize] += 1;
+        }
+        let chi_squared: f64 = bins.iter().map(|&n| (n as f64 - 100.0).powi(2) / 100.0).sum();
+        assert!(chi_squared < 3300.0, "chi squared {chi_squared}");
+
+        let block_count = (1u64 << 20) + 7;
+        let mut unchanged = 0u64;
+        let mut total = 0u64;
+        for _ in 0..200 {
+            let acc = pseudo_random_acc(&mut counter);
+            let base = next_read_address(&acc, block_count);
+            for word in 0..8 {
+                for bit in 0..64 {
+                    let mut flipped = acc;
+                    flipped[word] ^= 1 << bit;
+                    if next_read_address(&flipped, block_count) == base {
+                        unchanged += 1;
+                    }
+                    total += 1;
+                }
+            }
+        }
+        assert!(unchanged * 100 < total, "unchanged {unchanged} of {total}");
     }
 }

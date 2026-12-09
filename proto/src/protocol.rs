@@ -421,6 +421,9 @@ impl ServerSession {
         if block_count < 2 * LEAF_BLOCKS as u64 || block_count % LEAF_BLOCKS as u64 != 0 {
             return Err(format!("block count must be a positive multiple of {LEAF_BLOCKS}"));
         }
+        if block_count > 1u64 << 32 {
+            return Err("block count may not exceed 2^32".to_string());
+        }
         if sweep.chunk_steps == 0 || session_steps == 0 {
             return Err("round sizes must be positive".to_string());
         }
