@@ -9,6 +9,8 @@ use crate::merkle::{
     HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, build_arena_tree_pruned, build_empty_arena_tree, collect_multiproof, hash_leaf,
     leaf_blocks,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
 use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, absorb_challenge, plan_step_core, round_key, state_after_write};
 
 const ARENA_TREE_BASE: usize = 4;
@@ -424,6 +426,12 @@ impl ServerSession {
         }
         if session_steps as u64 > block_count || sweep.chunk_steps as u64 > block_count {
             return Err("a round may not write more blocks than the arena holds".to_string());
+        }
+        if session_reads == 0 || session_reads > MAX_SESSION_READS {
+            return Err(format!("session reads must be between 1 and {MAX_SESSION_READS}"));
+        }
+        if sweep.first_refs == 0 || sweep.first_refs > MAX_SWEEP_REFS || sweep.second_refs == 0 || sweep.second_refs > MAX_SWEEP_REFS {
+            return Err(format!("sweep refs must be between 1 and {MAX_SWEEP_REFS}"));
         }
         let seed = random_seed();
         Ok(ServerSession {

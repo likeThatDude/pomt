@@ -1,10 +1,9 @@
 use crate::merkle::Hash;
 use crate::protocol::{Answer, Checks, Commitment, LeafOpening, LeafProof, RoundPlan, StepProof, TreeProofs, TreeSide};
-use crate::{BLOCK_BYTES, Block, STATE_BYTES, Seed, State, StepKind};
+use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, Seed, State, StepKind};
 
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const MAX_CHECKS: usize = 256;
-const MAX_READS: usize = 16;
 const MAX_LEAF_BLOCKS: usize = 4;
 const MAX_PROOF_HASHES: usize = 1 << 17;
 const MAX_TEXT: usize = 1024;
@@ -196,7 +195,7 @@ fn read_answer(r: &mut Reader) -> WireResult<Answer> {
             1 => Some(read_opening(r)?),
             _ => return Err("bad option tag".to_string()),
         };
-        let reads_n = r.len(MAX_READS)?;
+        let reads_n = r.len(MAX_SESSION_READS as usize)?;
         let mut reads = Vec::with_capacity(reads_n);
         for _ in 0..reads_n {
             reads.push(read_opening(r)?);

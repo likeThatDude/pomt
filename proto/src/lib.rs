@@ -324,6 +324,7 @@ pub fn step_core(
 }
 
 pub const MAX_SWEEP_REFS: u32 = 8;
+pub const MAX_SESSION_READS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {

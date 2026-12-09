@@ -6,6 +6,7 @@ use proto::protocol::{
     Answer, Checks, Client, Commitment, LeafOpening, LeafProof, RoundPlan, ServerSession, StepProof, SweepPlan, TreeProofs, TreeSide,
     collect_claims, initial_state, written_before,
 };
+use proto::wire::{ClientMessage, decode_client, encode_client};
 use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_write};
 
 const BLOCKS: u64 = 3000;
@@ -429,6 +430,51 @@ fn server_rejects_bad_arena_and_round_sizes() -> () {
     assert!(ServerSession::new(0, READS, STEPS, SWEEP).is_err());
     assert!(ServerSession::new(3000, READS, 0, SWEEP).is_err());
     assert!(ServerSession::new(3000, READS, 3001, SWEEP).is_err());
+}
+
+#[test]
+fn server_rejects_read_and_ref_counts_outside_limits() -> () {
+    let refs = |first_refs: u32, second_refs: u32| SweepPlan {
+        first_refs,
+        second_refs,
+        ..SWEEP
+    };
+    assert!(ServerSession::new(3000, 0, STEPS, SWEEP).is_err());
+    assert!(ServerSession::new(3000, 17, STEPS, SWEEP).is_err());
+    assert!(ServerSession::new(3000, 1, STEPS, SWEEP).is_ok());
+    assert!(ServerSession::new(3000, 16, STEPS, SWEEP).is_ok());
+    assert!(ServerSession::new(3000, READS, STEPS, refs(0, 4)).is_err());
+    assert!(ServerSession::new(3000, READS, STEPS, refs(9, 4)).is_err());
+    assert!(ServerSession::new(3000, READS, STEPS, refs(8, 0)).is_err());
+    assert!(ServerSession::new(3000, READS, STEPS, refs(8, 9)).is_err());
+    assert!(ServerSession::new(3000, READS, STEPS, refs(1, 1)).is_ok());
+    assert!(ServerSession::new(3000, READS, STEPS, refs(8, 8)).is_ok());
+}
+
+fn run_wire_round(client: &mut Client, server: &mut ServerSession, challenge: &Seed) -> Result<(), String> {
+    let plan = server.begin_round(challenge)?;
+    client.run_round(&plan, challenge);
+    let checks = server.accept_commitment(client.commit(), 16, 16);
+    match decode_client(&encode_client(&ClientMessage::Answer(client.answer(&checks))))? {
+        ClientMessage::Answer(answer) => server.verify(&answer),
+        _ => Err("decoded a different message".to_string()),
+    }
+}
+
+#[test]
+fn honest_client_passes_at_boundary_read_and_ref_counts() -> () {
+    let boundaries = [(16, 1, 1), (1, 8, 8)];
+    for (reads, first_refs, second_refs) in boundaries {
+        let sweep = SweepPlan {
+            first_refs,
+            second_refs,
+            ..SWEEP
+        };
+        let mut server = ServerSession::new(BLOCKS, reads, STEPS, sweep).unwrap();
+        let mut client = Client::new(&server.seed(), BLOCKS);
+        let accepted = count_accepted_rounds(FILL_ROUNDS + 4, |round| run_wire_round(&mut client, &mut server, &challenge_for(round)));
+        assert_eq!(accepted, FILL_ROUNDS + 4);
+    }
 }
 
 #[test]
