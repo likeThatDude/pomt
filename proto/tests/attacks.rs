@@ -499,3 +499,53 @@ fn garbage_in_write_window_with_honest_last_step_is_rejected() -> () {
     attacker.garbage_window = true;
     assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), 0).is_err());
 }
+
+fn fail_fill_round(client: &mut Client, server: &mut ServerSession, round: u32) -> Result<(), String> {
+    let challenge = challenge_for(round);
+    let plan = server.begin_round(&challenge).unwrap();
+    client.run_round(&plan, &challenge);
+    let checks = server.accept_commitment(client.commit(), 16, 16);
+    let mut answer = client.answer(&checks);
+    answer.leaves.clear();
+    server.verify(&answer)
+}
+
+#[test]
+fn next_round_cannot_start_after_failed_verify() -> () {
+    let (mut client, mut server) = start_session();
+    assert!(fail_fill_round(&mut client, &mut server, 0).is_err());
+    assert!(server.begin_round(&challenge_for(1)).is_err());
+}
+
+#[test]
+fn session_cannot_continue_after_failed_fill_round() -> () {
+    let (mut client, mut server) = start_session();
+    assert!(fail_fill_round(&mut client, &mut server, 0).is_err());
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 1..FILL_ROUNDS + 2 {
+        let challenge = challenge_for(round);
+        assert!(server.begin_round(&challenge).is_err(), "round {round}");
+        let plan = RoundPlan {
+            kind: StepKind::Session { reads: READS, start: 0 },
+            steps: STEPS,
+        };
+        let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16, 16);
+        assert!(server.verify(&attacker.answer(&checks)).is_err(), "round {round}");
+        attacker.finish_round();
+    }
+}
+
+#[test]
+fn round_plan_cannot_be_replayed_without_begin_round() -> () {
+    let mut server = new_server();
+    let seed = server.seed();
+    let mut attacker = honest_attacker(&seed);
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16, 16);
+    server.verify(&attacker.answer(&checks)).unwrap();
+    attacker.finish_round();
+    attacker.final_state = initial_state(&seed);
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16, 16);
+    assert!(server.verify(&attacker.answer(&checks)).is_err());
+}

@@ -384,6 +384,7 @@ pub struct ServerSession {
     key: u64,
     pending: Option<Commitment>,
     round_checks: Option<Checks>,
+    failed: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -439,6 +440,7 @@ impl ServerSession {
             key: 0,
             pending: None,
             round_checks: None,
+            failed: false,
         })
     }
 
@@ -474,6 +476,9 @@ impl ServerSession {
     }
 
     pub fn begin_round(&mut self, challenge: &Seed) -> Result<RoundPlan, String> {
+        if self.failed {
+            return Err("session failed".to_string());
+        }
         if self.pending.is_some() || self.round_checks.is_some() {
             return Err("previous round not finished".to_string());
         }
@@ -486,8 +491,14 @@ impl ServerSession {
     }
 
     pub fn accept_commitment(&mut self, commitment: Commitment, step_checks: usize, leaf_checks: usize) -> Checks {
+        let Some(plan) = self.plan.filter(|_| !self.failed) else {
+            return Checks {
+                steps: Vec::new(),
+                leaves: Vec::new(),
+            };
+        };
         self.pending = Some(commitment);
-        let steps = self.plan.map_or(1, |p| p.steps) as u64;
+        let steps = plan.steps as u64;
         let checks = Checks {
             steps: random_distinct(step_checks, steps, &[0, steps - 1])
                 .into_iter()
@@ -576,9 +587,20 @@ impl ServerSession {
     }
 
     pub fn verify(&mut self, answer: &Answer) -> Result<(), String> {
+        if self.failed {
+            return Err("session failed".to_string());
+        }
+        let verdict = self.verify_round(answer);
+        if verdict.is_err() {
+            self.failed = true;
+        }
+        verdict
+    }
+
+    fn verify_round(&mut self, answer: &Answer) -> Result<(), String> {
         let commitment = self.pending.take().ok_or("no commitment")?;
         let checks = self.round_checks.take().ok_or("no checks")?;
-        let plan = self.plan.ok_or("no round plan")?;
+        let plan = self.plan.take().ok_or("no round plan")?;
         if answer.steps.len() != checks.steps.len() || answer.leaves.len() != checks.leaves.len() {
             return Err("answer does not match checks".to_string());
         }
