@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::merkle::multiproof_reaches_root;
+use crate::merkle::{multiproof_reaches_root, window_roots};
 use crate::merkle::{
-    HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, build_arena_tree_pruned, build_empty_arena_tree, collect_multiproof, hash_leaf,
-    leaf_blocks,
+    BlockWindow, HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, WindowProof, build_arena_tree_pruned, build_empty_arena_tree,
+    collect_multiproof, collect_window_proof, hash_leaf, leaf_blocks,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
@@ -36,12 +36,6 @@ pub struct StepProof {
     pub after: LeafOpening,
 }
 
-pub struct LeafProof {
-    pub leaf: u64,
-    pub old: LeafOpening,
-    pub new: LeafOpening,
-}
-
 #[derive(Clone, Copy)]
 pub struct Commitment {
     pub final_state: State,
@@ -50,7 +44,6 @@ pub struct Commitment {
 
 pub struct Checks {
     pub steps: Vec<u32>,
-    pub leaves: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -61,7 +54,7 @@ pub struct TreeProofs {
 
 pub struct Answer {
     pub steps: Vec<StepProof>,
-    pub leaves: Vec<LeafProof>,
+    pub window: WindowProof,
     pub proofs: TreeProofs,
 }
 
@@ -107,6 +100,14 @@ pub fn written_before(addr: u64, step: u32, plan: &RoundPlan, block_count: u64) 
     window_offset(addr, plan, block_count) < step as u64
 }
 
+pub fn write_window(plan: &RoundPlan, block_count: u64) -> BlockWindow {
+    BlockWindow {
+        start: plan.kind.window_start() % block_count,
+        len: plan.steps as u64,
+        block_count,
+    }
+}
+
 fn add_claim(map: &mut BTreeMap<u64, Hash>, index: u64, hash: Hash) -> bool {
     match map.insert(index, hash) {
         Some(previous) => previous == hash,
@@ -125,7 +126,7 @@ fn claim_opening(claims: &mut Claims, opening: &LeafOpening) -> bool {
     }
 }
 
-pub fn collect_claims(steps: &[StepProof], leaves: &[LeafProof]) -> Option<Claims> {
+pub fn collect_claims(steps: &[StepProof]) -> Option<Claims> {
     let mut claims = Claims::default();
     for proof in steps {
         let ok = proof.before.as_ref().is_none_or(|o| claim_opening(&mut claims, o))
@@ -133,11 +134,6 @@ pub fn collect_claims(steps: &[StepProof], leaves: &[LeafProof]) -> Option<Claim
             && claim_opening(&mut claims, &proof.old)
             && claim_opening(&mut claims, &proof.after);
         if !ok {
-            return None;
-        }
-    }
-    for proof in leaves {
-        if !(claim_opening(&mut claims, &proof.old) && claim_opening(&mut claims, &proof.new)) {
             return None;
         }
     }
@@ -164,8 +160,10 @@ impl Answer {
                     + opening_bytes(&p.after)
             })
             .sum();
-        let leaves: usize = self.leaves.iter().map(|l| 8 + opening_bytes(&l.old) + opening_bytes(&l.new)).sum();
-        steps + leaves + 32 * (self.proofs.old_arena.len() + self.proofs.new_arena.len())
+        let window = &self.window;
+        let window_hashes = window.untouched.len() + window.old_rewritten.len() + window.new_rewritten.len();
+        let window_bytes = 32 * window_hashes + LEAF_BYTES * (window.old_edges.len() + window.new_edges.len());
+        steps + window_bytes + 32 * (self.proofs.old_arena.len() + self.proofs.new_arena.len())
     }
 }
 
@@ -345,27 +343,23 @@ impl Client {
 
     pub fn answer(&mut self, checks: &Checks) -> Answer {
         let steps: Vec<StepProof> = checks.steps.iter().map(|&j| self.prove_step(j)).collect();
-        let leaves: Vec<LeafProof> = checks
-            .leaves
-            .iter()
-            .map(|&leaf| LeafProof {
-                leaf,
-                old: self.old_opening(leaf),
-                new: self.new_opening(leaf),
-            })
-            .collect();
-        let claims = collect_claims(&steps, &leaves).expect("honest answer has consistent claims");
+        let claims = collect_claims(&steps).expect("honest answer has consistent claims");
         let overlay = self.overlay.as_ref().unwrap();
         let arena_leaves = self.tree.leaf_count();
+        let old_node = |d, i| self.tree.node_rebuilding(d, i, &|leaf| hash_leaf(leaf, &self.old_opening(leaf).blocks));
+        let new_node = |d, i| self.tree.node_after_overlay(overlay, d, i, &|leaf| hash_leaf(leaf, leaf_blocks(&self.arena, leaf)));
         let proofs = TreeProofs {
-            old_arena: collect_multiproof(arena_leaves, &claimed_indices(&claims.old_arena), |d, i| {
-                self.tree.node_rebuilding(d, i, &|leaf| hash_leaf(leaf, &self.old_opening(leaf).blocks))
-            }),
-            new_arena: collect_multiproof(arena_leaves, &claimed_indices(&claims.new_arena), |d, i| {
-                self.tree.node_after_overlay(overlay, d, i, &|leaf| hash_leaf(leaf, leaf_blocks(&self.arena, leaf)))
-            }),
+            old_arena: collect_multiproof(arena_leaves, &claimed_indices(&claims.old_arena), old_node),
+            new_arena: collect_multiproof(arena_leaves, &claimed_indices(&claims.new_arena), new_node),
         };
-        let answer = Answer { steps, leaves, proofs };
+        let window = collect_window_proof(
+            &write_window(&self.plan, self.block_count()),
+            old_node,
+            new_node,
+            |leaf| self.old_opening(leaf).blocks,
+            |leaf| leaf_blocks(&self.arena, leaf).to_vec(),
+        );
+        let answer = Answer { steps, window, proofs };
         self.tree.apply_overlay(self.overlay.take().unwrap());
         answer
     }
@@ -501,12 +495,9 @@ impl ServerSession {
         Ok(plan)
     }
 
-    pub fn accept_commitment(&mut self, commitment: Commitment, step_checks: usize, leaf_checks: usize) -> Checks {
+    pub fn accept_commitment(&mut self, commitment: Commitment, step_checks: usize) -> Checks {
         let Some(plan) = self.plan.filter(|_| !self.failed) else {
-            return Checks {
-                steps: Vec::new(),
-                leaves: Vec::new(),
-            };
+            return Checks { steps: Vec::new() };
         };
         self.pending = Some(commitment);
         let steps = plan.steps as u64;
@@ -515,12 +506,8 @@ impl ServerSession {
                 .into_iter()
                 .map(|s| s as u32)
                 .collect(),
-            leaves: random_distinct(leaf_checks, self.arena_leaves(), &[]),
         };
-        self.round_checks = Some(Checks {
-            steps: checks.steps.clone(),
-            leaves: checks.leaves.clone(),
-        });
+        self.round_checks = Some(Checks { steps: checks.steps.clone() });
         checks
     }
 
@@ -570,22 +557,21 @@ impl ServerSession {
         Ok(())
     }
 
-    fn verify_leaf(&self, plan: &RoundPlan, proof: &LeafProof) -> Result<(), String> {
-        let leaf = proof.leaf;
-        for b in 0..LEAF_BLOCKS as u64 {
-            let addr = leaf * LEAF_BLOCKS as u64 + b;
-            let old = Self::open_block(&proof.old, TreeSide::Old, addr).ok_or(format!("leaf {leaf}: bad old opening"))?;
-            let new = Self::open_block(&proof.new, TreeSide::New, addr).ok_or(format!("leaf {leaf}: bad new opening"))?;
-            let in_window = window_offset(addr, plan, self.block_count) < plan.steps as u64;
-            if !in_window && old != new {
-                return Err(format!("leaf {leaf}: block {b} outside the write window changed"));
-            }
+    fn verify_window(&self, plan: &RoundPlan, answer: &Answer, commitment: &Commitment) -> Result<(), String> {
+        let old_root = self.arena_root.as_ref().ok_or("no arena root")?;
+        let (rebuilt_old, rebuilt_new) =
+            window_roots(&write_window(plan, self.block_count), &answer.window).ok_or("malformed write window proof")?;
+        if rebuilt_old != *old_root {
+            return Err("write window proof does not match previous arena root".to_string());
+        }
+        if rebuilt_new != commitment.arena_root {
+            return Err("arena changed outside the write window".to_string());
         }
         Ok(())
     }
 
     fn verify_memberships(&self, answer: &Answer, commitment: &Commitment) -> Result<(), String> {
-        let claims = collect_claims(&answer.steps, &answer.leaves).ok_or("conflicting or malformed openings")?;
+        let claims = collect_claims(&answer.steps).ok_or("conflicting or malformed openings")?;
         let old_root = self.arena_root.as_ref().ok_or("no arena root")?;
         let leaves = self.arena_leaves();
         if !multiproof_reaches_root(old_root, leaves, &claims.old_arena, &answer.proofs.old_arena) {
@@ -612,21 +598,16 @@ impl ServerSession {
         let commitment = self.pending.take().ok_or("no commitment")?;
         let checks = self.round_checks.take().ok_or("no checks")?;
         let plan = self.plan.take().ok_or("no round plan")?;
-        if answer.steps.len() != checks.steps.len() || answer.leaves.len() != checks.leaves.len() {
+        if answer.steps.len() != checks.steps.len() {
             return Err("answer does not match checks".to_string());
         }
+        self.verify_window(&plan, answer, &commitment)?;
         self.verify_memberships(answer, &commitment)?;
         for (proof, &j) in answer.steps.iter().zip(&checks.steps) {
             if proof.index != j {
                 return Err("answer for wrong step".to_string());
             }
             self.verify_step(&plan, proof, &commitment)?;
-        }
-        for (proof, &leaf) in answer.leaves.iter().zip(&checks.leaves) {
-            if proof.leaf != leaf {
-                return Err("answer for wrong leaf".to_string());
-            }
-            self.verify_leaf(&plan, proof)?;
         }
         self.arena_root = Some(commitment.arena_root);
         self.final_state = commitment.final_state;

@@ -180,7 +180,7 @@ async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64
         let ClientMessage::Commit(commitment) = commit_message else {
             return Err(format!("round {round}: expected commitment"));
         };
-        let checks = session.accept_commitment(commitment, config.checks, config.checks);
+        let checks = session.accept_commitment(commitment, config.checks);
         send(socket, &ServerMessage::Checks(checks)).await?;
         let checks_at = Instant::now();
         let (answer_message, answer_bytes) = receive(socket, Duration::from_millis(config.answer_ms))

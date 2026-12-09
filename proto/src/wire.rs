@@ -1,11 +1,13 @@
-use crate::merkle::Hash;
-use crate::protocol::{Answer, Checks, Commitment, LeafOpening, LeafProof, RoundPlan, StepProof, TreeProofs, TreeSide};
+use crate::merkle::{Hash, WindowProof};
+use crate::protocol::{Answer, Checks, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide};
 use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, Seed, State, StepKind};
 
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const MAX_CHECKS: usize = 256;
 const MAX_LEAF_BLOCKS: usize = 4;
 const MAX_PROOF_HASHES: usize = 1 << 17;
+const MAX_WINDOW_HASHES: usize = 256;
+const MAX_EDGE_LEAVES: usize = 2;
 const MAX_TEXT: usize = 1024;
 
 pub enum ServerMessage {
@@ -120,10 +122,7 @@ fn write_opening(w: &mut Writer, o: &LeafOpening) {
         TreeSide::New => 1,
     });
     w.u64(o.leaf);
-    w.len(o.blocks.len());
-    for block in &o.blocks {
-        w.bytes(block);
-    }
+    write_blocks(w, &o.blocks);
 }
 
 fn read_opening(r: &mut Reader) -> WireResult<LeafOpening> {
@@ -133,12 +132,40 @@ fn read_opening(r: &mut Reader) -> WireResult<LeafOpening> {
         _ => return Err("bad tree side".to_string()),
     };
     let leaf = r.u64()?;
+    let blocks = read_blocks(r)?;
+    Ok(LeafOpening { side, leaf, blocks })
+}
+
+fn write_blocks(w: &mut Writer, blocks: &[Block]) {
+    w.len(blocks.len());
+    for block in blocks {
+        w.bytes(block);
+    }
+}
+
+fn read_blocks(r: &mut Reader) -> WireResult<Vec<Block>> {
     let n = r.len(MAX_LEAF_BLOCKS)?;
     let mut blocks: Vec<Block> = Vec::with_capacity(n);
     for _ in 0..n {
         blocks.push(r.array::<BLOCK_BYTES>()?);
     }
-    Ok(LeafOpening { side, leaf, blocks })
+    Ok(blocks)
+}
+
+fn write_edges(w: &mut Writer, edges: &[Vec<Block>]) {
+    w.len(edges.len());
+    for blocks in edges {
+        write_blocks(w, blocks);
+    }
+}
+
+fn read_edges(r: &mut Reader) -> WireResult<Vec<Vec<Block>>> {
+    let n = r.len(MAX_EDGE_LEAVES)?;
+    let mut edges = Vec::with_capacity(n);
+    for _ in 0..n {
+        edges.push(read_blocks(r)?);
+    }
+    Ok(edges)
 }
 
 fn write_hashes(w: &mut Writer, hashes: &[Hash]) {
@@ -148,8 +175,8 @@ fn write_hashes(w: &mut Writer, hashes: &[Hash]) {
     }
 }
 
-fn read_hashes(r: &mut Reader) -> WireResult<Vec<Hash>> {
-    let n = r.len(MAX_PROOF_HASHES)?;
+fn read_hashes(r: &mut Reader, max: usize) -> WireResult<Vec<Hash>> {
+    let n = r.len(max)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         out.push(r.array::<32>()?);
@@ -175,12 +202,11 @@ fn write_answer(w: &mut Writer, a: &Answer) {
         write_opening(w, &s.old);
         write_opening(w, &s.after);
     }
-    w.len(a.leaves.len());
-    for l in &a.leaves {
-        w.u64(l.leaf);
-        write_opening(w, &l.old);
-        write_opening(w, &l.new);
-    }
+    write_hashes(w, &a.window.untouched);
+    write_hashes(w, &a.window.old_rewritten);
+    write_hashes(w, &a.window.new_rewritten);
+    write_edges(w, &a.window.old_edges);
+    write_edges(w, &a.window.new_edges);
     write_hashes(w, &a.proofs.old_arena);
     write_hashes(w, &a.proofs.new_arena);
 }
@@ -208,20 +234,18 @@ fn read_answer(r: &mut Reader) -> WireResult<Answer> {
             after: read_opening(r)?,
         });
     }
-    let n = r.len(MAX_CHECKS)?;
-    let mut leaves = Vec::with_capacity(n);
-    for _ in 0..n {
-        leaves.push(LeafProof {
-            leaf: r.u64()?,
-            old: read_opening(r)?,
-            new: read_opening(r)?,
-        });
-    }
-    let proofs = TreeProofs {
-        old_arena: read_hashes(r)?,
-        new_arena: read_hashes(r)?,
+    let window = WindowProof {
+        untouched: read_hashes(r, MAX_WINDOW_HASHES)?,
+        old_rewritten: read_hashes(r, MAX_WINDOW_HASHES)?,
+        new_rewritten: read_hashes(r, MAX_WINDOW_HASHES)?,
+        old_edges: read_edges(r)?,
+        new_edges: read_edges(r)?,
     };
-    Ok(Answer { steps, leaves, proofs })
+    let proofs = TreeProofs {
+        old_arena: read_hashes(r, MAX_PROOF_HASHES)?,
+        new_arena: read_hashes(r, MAX_PROOF_HASHES)?,
+    };
+    Ok(Answer { steps, window, proofs })
 }
 
 pub fn encode_server(message: &ServerMessage) -> Vec<u8> {
@@ -249,10 +273,6 @@ pub fn encode_server(message: &ServerMessage) -> Vec<u8> {
             w.len(c.steps.len());
             for s in &c.steps {
                 w.u32(*s);
-            }
-            w.len(c.leaves.len());
-            for l in &c.leaves {
-                w.u64(*l);
             }
         }
         ServerMessage::Done { accepted, detail } => {
@@ -286,12 +306,7 @@ pub fn decode_server(data: &[u8]) -> WireResult<ServerMessage> {
             for _ in 0..n {
                 steps.push(r.u32()?);
             }
-            let n = r.len(MAX_CHECKS)?;
-            let mut leaves = Vec::with_capacity(n);
-            for _ in 0..n {
-                leaves.push(r.u64()?);
-            }
-            ServerMessage::Checks(Checks { steps, leaves })
+            ServerMessage::Checks(Checks { steps })
         }
         4 => {
             let accepted = r.u8()? == 1;

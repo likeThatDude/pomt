@@ -146,6 +146,161 @@ pub fn subtree_root(leaf_count: u64, depth: usize, index: u64, leaf_hash: &(impl
     reduce_group((first..last).map(leaf_hash).collect(), depth)
 }
 
+#[derive(Clone, Copy)]
+pub struct BlockWindow {
+    pub start: u64,
+    pub len: u64,
+    pub block_count: u64,
+}
+
+impl BlockWindow {
+    pub fn contains(&self, addr: u64) -> bool {
+        (addr + self.block_count - self.start % self.block_count) % self.block_count < self.len
+    }
+
+    fn count_inside(&self, first: u64, end: u64) -> u64 {
+        let overlap = |a: u64, b: u64| end.min(b).saturating_sub(first.max(a));
+        let start = self.start % self.block_count;
+        let stop = start + self.len.min(self.block_count);
+        if stop <= self.block_count {
+            overlap(start, stop)
+        } else {
+            overlap(start, self.block_count) + overlap(0, stop - self.block_count)
+        }
+    }
+
+    fn leaf_count(&self) -> u64 {
+        self.block_count / LEAF_BLOCKS as u64
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowNode {
+    Untouched,
+    Rewritten,
+    Edge,
+    Split,
+}
+
+fn classify_window_node(window: &BlockWindow, depth: usize, index: u64) -> WindowNode {
+    let first = (index << depth) * LEAF_BLOCKS as u64;
+    let end = ((index + 1) << depth).min(window.leaf_count()) * LEAF_BLOCKS as u64;
+    let inside = window.count_inside(first, end);
+    if inside == 0 {
+        WindowNode::Untouched
+    } else if inside == end - first {
+        WindowNode::Rewritten
+    } else if depth == 0 {
+        WindowNode::Edge
+    } else {
+        WindowNode::Split
+    }
+}
+
+fn visit_window_cover(window: &BlockWindow, depth: usize, index: u64, visit: &mut impl FnMut(WindowNode, usize, u64)) {
+    match classify_window_node(window, depth, index) {
+        WindowNode::Split => {
+            visit_window_cover(window, depth - 1, 2 * index, visit);
+            if 2 * index + 1 < level_len(window.leaf_count(), depth - 1) {
+                visit_window_cover(window, depth - 1, 2 * index + 1, visit);
+            }
+        }
+        role => visit(role, depth, index),
+    }
+}
+
+#[derive(Default)]
+pub struct WindowProof {
+    pub untouched: Vec<Hash>,
+    pub old_rewritten: Vec<Hash>,
+    pub new_rewritten: Vec<Hash>,
+    pub old_edges: Vec<Vec<Block>>,
+    pub new_edges: Vec<Vec<Block>>,
+}
+
+pub fn collect_window_proof(
+    window: &BlockWindow,
+    old_node: impl Fn(usize, u64) -> Hash,
+    new_node: impl Fn(usize, u64) -> Hash,
+    old_leaf: impl Fn(u64) -> Vec<Block>,
+    new_leaf: impl Fn(u64) -> Vec<Block>,
+) -> WindowProof {
+    let mut proof = WindowProof::default();
+    visit_window_cover(window, tree_depth(window.leaf_count()), 0, &mut |role, depth, index| match role {
+        WindowNode::Untouched => proof.untouched.push(old_node(depth, index)),
+        WindowNode::Rewritten => {
+            proof.old_rewritten.push(old_node(depth, index));
+            proof.new_rewritten.push(new_node(depth, index));
+        }
+        _ => {
+            proof.old_edges.push(old_leaf(index));
+            proof.new_edges.push(new_leaf(index));
+        }
+    });
+    proof
+}
+
+struct WindowSupply<'a> {
+    untouched: std::slice::Iter<'a, Hash>,
+    old_rewritten: std::slice::Iter<'a, Hash>,
+    new_rewritten: std::slice::Iter<'a, Hash>,
+    old_edges: std::slice::Iter<'a, Vec<Block>>,
+    new_edges: std::slice::Iter<'a, Vec<Block>>,
+}
+
+fn edge_keeps_outside_blocks(window: &BlockWindow, leaf: u64, old: &[Block], new: &[Block]) -> bool {
+    old.len() == LEAF_BLOCKS
+        && new.len() == LEAF_BLOCKS
+        && (0..LEAF_BLOCKS).all(|b| window.contains(leaf * LEAF_BLOCKS as u64 + b as u64) || old[b] == new[b])
+}
+
+fn descend_window(window: &BlockWindow, depth: usize, index: u64, supply: &mut WindowSupply) -> Option<(Hash, Hash)> {
+    match classify_window_node(window, depth, index) {
+        WindowNode::Untouched => {
+            let hash = *supply.untouched.next()?;
+            Some((hash, hash))
+        }
+        WindowNode::Rewritten => Some((*supply.old_rewritten.next()?, *supply.new_rewritten.next()?)),
+        WindowNode::Edge => {
+            let old = supply.old_edges.next()?;
+            let new = supply.new_edges.next()?;
+            if !edge_keeps_outside_blocks(window, index, old, new) {
+                return None;
+            }
+            Some((hash_leaf(index, old), hash_leaf(index, new)))
+        }
+        WindowNode::Split => {
+            let left = descend_window(window, depth - 1, 2 * index, supply)?;
+            let right = if 2 * index + 1 < level_len(window.leaf_count(), depth - 1) {
+                descend_window(window, depth - 1, 2 * index + 1, supply)?
+            } else {
+                left
+            };
+            Some((hash_node(&left.0, &right.0), hash_node(&left.1, &right.1)))
+        }
+    }
+}
+
+pub fn window_roots(window: &BlockWindow, proof: &WindowProof) -> Option<(Hash, Hash)> {
+    if window.block_count == 0 || window.block_count % LEAF_BLOCKS as u64 != 0 {
+        return None;
+    }
+    let mut supply = WindowSupply {
+        untouched: proof.untouched.iter(),
+        old_rewritten: proof.old_rewritten.iter(),
+        new_rewritten: proof.new_rewritten.iter(),
+        old_edges: proof.old_edges.iter(),
+        new_edges: proof.new_edges.iter(),
+    };
+    let roots = descend_window(window, tree_depth(window.leaf_count()), 0, &mut supply)?;
+    let exhausted = supply.untouched.next().is_none()
+        && supply.old_rewritten.next().is_none()
+        && supply.new_rewritten.next().is_none()
+        && supply.old_edges.next().is_none()
+        && supply.new_edges.next().is_none();
+    exhausted.then_some(roots)
+}
+
 pub struct HashTree {
     base: usize,
     leaf_count: u64,

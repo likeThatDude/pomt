@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use proto::merkle::{HashTree, LEAF_BLOCKS, build_arena_tree, collect_multiproof, hash_node, leaf_blocks, multiproof_reaches_root};
+use proto::merkle::{
+    HashTree, LEAF_BLOCKS, build_arena_tree, collect_multiproof, collect_window_proof, hash_node, leaf_blocks, multiproof_reaches_root,
+};
 use proto::protocol::{
-    Answer, Checks, Client, Commitment, LeafOpening, LeafProof, RoundPlan, ServerSession, StepProof, SweepPlan, TreeProofs, TreeSide,
-    collect_claims, initial_state, written_before,
+    Answer, Checks, Client, Commitment, LeafOpening, RoundPlan, ServerSession, StepProof, SweepPlan, TreeProofs, TreeSide, collect_claims,
+    initial_state, write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
 use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_write};
@@ -36,7 +38,7 @@ fn start_session() -> (Client, ServerSession) {
 fn run_client_round(client: &mut Client, server: &mut ServerSession, server_challenge: &Seed, client_challenge: &Seed) -> Result<(), String> {
     let plan = server.begin_round(server_challenge)?;
     client.run_round(&plan, client_challenge);
-    let checks = server.accept_commitment(client.commit(), 16, 16);
+    let checks = server.accept_commitment(client.commit(), 16);
     let answer = client.answer(&checks);
     server.verify(&answer)
 }
@@ -56,7 +58,7 @@ struct Attacker {
     arena: Arena,
     honest_reads: bool,
     publish_writes: bool,
-    tamper_outside_window: bool,
+    tamper_block: Option<u64>,
     garbage_window: bool,
     end_arena: Option<Arena>,
     final_state: State,
@@ -72,7 +74,7 @@ impl Attacker {
             arena: Arena::zeroed(BLOCKS),
             honest_reads: false,
             publish_writes: false,
-            tamper_outside_window: false,
+            tamper_block: None,
             garbage_window: false,
             end_arena: None,
             final_state: initial_state(seed),
@@ -130,9 +132,8 @@ impl Attacker {
             self.publish_garbage_window();
         }
         let mut working = self.end_arena.take().unwrap();
-        if self.tamper_outside_window {
-            let outside = (plan.kind.window_start() + plan.steps as u64 + 10) % BLOCKS;
-            working.set_block(outside, [0xAA; 64]);
+        if let Some(block) = self.tamper_block {
+            working.set_block(block, [0xAA; 64]);
         }
         self.end_arena = Some(working);
         Commitment {
@@ -219,16 +220,7 @@ impl Attacker {
                 }
             })
             .collect();
-        let leaves: Vec<LeafProof> = checks
-            .leaves
-            .iter()
-            .map(|&leaf| LeafProof {
-                leaf,
-                old: self.opening(TreeSide::Old, leaf),
-                new: self.opening(TreeSide::New, leaf),
-            })
-            .collect();
-        let claims = collect_claims(&steps, &leaves).unwrap();
+        let claims = collect_claims(&steps).unwrap();
         let keys = |m: &BTreeMap<u64, [u8; 32]>| -> BTreeSet<u64> { m.keys().copied().collect() };
         let old_tree = build_arena_tree(&self.arena);
         let new_tree = build_arena_tree(self.published());
@@ -237,13 +229,20 @@ impl Attacker {
             old_arena: collect_multiproof(leaf_count, &keys(&claims.old_arena), |d, i| old_tree.node(d, i)),
             new_arena: collect_multiproof(leaf_count, &keys(&claims.new_arena), |d, i| new_tree.node(d, i)),
         };
-        Answer { steps, leaves, proofs }
+        let window = collect_window_proof(
+            &write_window(&self.plan, BLOCKS),
+            |d, i| old_tree.node(d, i),
+            |d, i| new_tree.node(d, i),
+            |leaf| leaf_blocks(&self.arena, leaf).to_vec(),
+            |leaf| leaf_blocks(self.published(), leaf).to_vec(),
+        );
+        Answer { steps, window, proofs }
     }
 }
 
-fn run_attacker_round(attacker: &mut Attacker, server: &mut ServerSession, challenge: &Seed, leaf_checks: usize) -> Result<(), String> {
+fn run_attacker_round(attacker: &mut Attacker, server: &mut ServerSession, challenge: &Seed) -> Result<(), String> {
     let plan = server.begin_round(challenge)?;
-    let checks = server.accept_commitment(attacker.compute_round(&plan, challenge), 16, leaf_checks);
+    let checks = server.accept_commitment(attacker.compute_round(&plan, challenge), 16);
     let verdict = server.verify(&attacker.answer(&checks));
     attacker.finish_round();
     verdict
@@ -270,7 +269,7 @@ fn honest_client_passes_fill_and_session_rounds() -> () {
 fn honest_attacker_model_matches_the_real_client() -> () {
     let mut server = new_server();
     let mut attacker = honest_attacker(&server.seed());
-    let accepted = count_accepted_rounds(FILL_ROUNDS + 8, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
+    let accepted = count_accepted_rounds(FILL_ROUNDS + 8, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round)));
     assert_eq!(accepted, FILL_ROUNDS + 8);
 }
 
@@ -284,7 +283,7 @@ fn server_schedules_fill_then_a_sliding_session_window() -> () {
         let plan = server.begin_round(&challenge).unwrap();
         plans.push((plan.kind, plan.steps));
         client.run_round(&plan, &challenge);
-        let checks = server.accept_commitment(client.commit(), 4, 4);
+        let checks = server.accept_commitment(client.commit(), 4);
         server.verify(&client.answer(&checks)).unwrap();
     }
     let expected = vec![
@@ -311,7 +310,6 @@ fn next_round_cannot_start_before_previous_is_verified() -> () {
             arena_root: [0u8; 32],
         },
         4,
-        4,
     );
     assert!(server.begin_round(&challenge_for(1)).is_err());
 }
@@ -328,7 +326,7 @@ fn precomputed_arena_instead_of_fill_is_rejected() -> () {
 fn frozen_arena_that_never_applies_writes_is_rejected() -> () {
     let mut server = new_server();
     let mut attacker = Attacker::new(&server.seed());
-    let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
+    let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round)));
     assert_eq!(accepted, 0);
 }
 
@@ -337,11 +335,11 @@ fn freezing_after_honest_fill_is_rejected_in_first_session_round() -> () {
     let mut server = new_server();
     let mut attacker = honest_attacker(&server.seed());
     for round in 0..FILL_ROUNDS {
-        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16), Ok(()));
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
     }
     attacker.honest_reads = false;
     attacker.publish_writes = false;
-    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), 16).is_err());
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS)).is_err());
 }
 
 #[test]
@@ -349,16 +347,16 @@ fn stale_reads_are_rejected_even_when_writes_are_published() -> () {
     let mut server = new_server();
     let mut attacker = Attacker::new(&server.seed());
     attacker.publish_writes = true;
-    let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
+    let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round)));
     assert_eq!(accepted, 0);
 }
 
 #[test]
-fn unchanged_arena_root_is_rejected_even_without_leaf_checks() -> () {
+fn unchanged_arena_root_is_rejected() -> () {
     let mut server = new_server();
     let mut attacker = Attacker::new(&server.seed());
     attacker.honest_reads = true;
-    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(0), 0).is_err());
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(0)).is_err());
 }
 
 #[test]
@@ -366,11 +364,38 @@ fn block_changed_outside_the_write_window_is_rejected() -> () {
     let mut server = new_server();
     let mut attacker = honest_attacker(&server.seed());
     for round in 0..FILL_ROUNDS {
-        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16), Ok(()));
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
     }
-    attacker.tamper_outside_window = true;
-    let all_leaves = (BLOCKS / LEAF_BLOCKS as u64) as usize;
-    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), all_leaves).is_err());
+    attacker.tamper_block = Some(510);
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS)).is_err());
+}
+
+fn verdict_after_tampering(session_steps: u32, honest_rounds: u32, tamper_block: Option<u64>) -> Result<(), String> {
+    let mut server = ServerSession::new(BLOCKS, READS, session_steps, SWEEP).unwrap();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..honest_rounds {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
+    }
+    attacker.tamper_block = tamper_block;
+    run_attacker_round(&mut attacker, &mut server, &challenge_for(honest_rounds))
+}
+
+#[test]
+fn block_changed_in_leaf_far_from_the_write_window_is_rejected() -> () {
+    assert_eq!(verdict_after_tampering(498, FILL_ROUNDS, None), Ok(()));
+    assert!(verdict_after_tampering(498, FILL_ROUNDS, Some(2000)).is_err());
+}
+
+#[test]
+fn block_outside_the_window_in_an_edge_leaf_is_rejected() -> () {
+    assert!(verdict_after_tampering(498, FILL_ROUNDS, Some(498)).is_err());
+    assert!(verdict_after_tampering(498, FILL_ROUNDS + 1, Some(497)).is_err());
+}
+
+#[test]
+fn block_outside_a_wrapping_window_in_an_edge_leaf_is_rejected() -> () {
+    assert_eq!(verdict_after_tampering(498, FILL_ROUNDS + 6, None), Ok(()));
+    assert!(verdict_after_tampering(498, FILL_ROUNDS + 6, Some(486)).is_err());
 }
 
 #[test]
@@ -387,7 +412,7 @@ fn step_zero_cannot_borrow_previous_state() -> () {
     let challenge = challenge_for(0);
     let plan = server.begin_round(&challenge).unwrap();
     client.run_round(&plan, &challenge);
-    let checks = server.accept_commitment(client.commit(), 16, 16);
+    let checks = server.accept_commitment(client.commit(), 16);
     let mut answer = client.answer(&checks);
     let zero = answer.steps.iter().position(|p| p.index == 0).unwrap();
     let last = answer.steps.iter().position(|p| p.index == plan.steps - 1).unwrap();
@@ -403,11 +428,11 @@ fn malformed_proofs_are_rejected_without_crashing_server() -> () {
         let challenge = challenge_for(0);
         let plan = server.begin_round(&challenge).unwrap();
         client.run_round(&plan, &challenge);
-        let checks = server.accept_commitment(client.commit(), 16, 16);
+        let checks = server.accept_commitment(client.commit(), 16);
         let mut answer = client.answer(&checks);
         let with_reads = answer.steps.iter().position(|p| !p.reads.is_empty()).unwrap();
         match damage {
-            0 => answer.leaves[0].new.blocks.truncate(1),
+            0 => answer.steps[0].after.blocks.truncate(1),
             1 => answer.steps[with_reads].reads.truncate(1),
             2 => answer.proofs.old_arena.push([0u8; 32]),
             3 => answer.steps[0].after.side = TreeSide::Old,
@@ -459,7 +484,7 @@ fn server_rejects_read_and_ref_counts_outside_limits() -> () {
 fn run_wire_round(client: &mut Client, server: &mut ServerSession, challenge: &Seed) -> Result<(), String> {
     let plan = server.begin_round(challenge)?;
     client.run_round(&plan, challenge);
-    let checks = server.accept_commitment(client.commit(), 16, 16);
+    let checks = server.accept_commitment(client.commit(), 16);
     match decode_client(&encode_client(&ClientMessage::Answer(client.answer(&checks))))? {
         ClientMessage::Answer(answer) => server.verify(&answer),
         _ => Err("decoded a different message".to_string()),
@@ -489,16 +514,18 @@ fn same_leaf_opened_with_two_contents_is_rejected() -> () {
         leaf: 7,
         blocks: vec![[first; 64], [0u8; 64], [0u8; 64], [0u8; 64]],
     };
-    let proof = |old: LeafOpening| LeafProof {
-        leaf: 7,
-        new: LeafOpening {
+    let proof = |read: LeafOpening| StepProof {
+        index: 0,
+        before: None,
+        reads: vec![read],
+        old: opening(1),
+        after: LeafOpening {
             side: TreeSide::New,
             ..opening(1)
         },
-        old,
     };
-    assert!(collect_claims(&[], &[proof(opening(1)), proof(opening(1))]).is_some());
-    assert!(collect_claims(&[], &[proof(opening(1)), proof(opening(2))]).is_none());
+    assert!(collect_claims(&[proof(opening(1))]).is_some());
+    assert!(collect_claims(&[proof(opening(2))]).is_none());
 }
 
 #[test]
@@ -545,19 +572,19 @@ fn garbage_in_write_window_with_honest_last_step_is_rejected() -> () {
     let mut server = new_server();
     let mut attacker = honest_attacker(&server.seed());
     for round in 0..FILL_ROUNDS {
-        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16), Ok(()));
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
     }
     attacker.garbage_window = true;
-    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), 0).is_err());
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS)).is_err());
 }
 
 fn fail_fill_round(client: &mut Client, server: &mut ServerSession, round: u32) -> Result<(), String> {
     let challenge = challenge_for(round);
     let plan = server.begin_round(&challenge).unwrap();
     client.run_round(&plan, &challenge);
-    let checks = server.accept_commitment(client.commit(), 16, 16);
+    let checks = server.accept_commitment(client.commit(), 16);
     let mut answer = client.answer(&checks);
-    answer.leaves.clear();
+    answer.window.untouched.clear();
     server.verify(&answer)
 }
 
@@ -580,7 +607,7 @@ fn session_cannot_continue_after_failed_fill_round() -> () {
             kind: StepKind::Session { reads: READS, start: 0 },
             steps: STEPS,
         };
-        let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16, 16);
+        let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
         assert!(server.verify(&attacker.answer(&checks)).is_err(), "round {round}");
         attacker.finish_round();
     }
@@ -593,10 +620,67 @@ fn round_plan_cannot_be_replayed_without_begin_round() -> () {
     let mut attacker = honest_attacker(&seed);
     let challenge = challenge_for(0);
     let plan = server.begin_round(&challenge).unwrap();
-    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16, 16);
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
     server.verify(&attacker.answer(&checks)).unwrap();
     attacker.finish_round();
     attacker.final_state = initial_state(&seed);
-    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16, 16);
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
     assert!(server.verify(&attacker.answer(&checks)).is_err());
+}
+
+#[test]
+fn honest_client_passes_for_many_arena_and_window_sizes() -> () {
+    let cases = [
+        (3000u64, 3000u32, 3000u32, 6u32),
+        (3000, 1, 1024, 10),
+        (3000, 498, 1024, 16),
+        (3000, 499, 1000, 16),
+        (3000, 500, 3000, 12),
+        (3000, 2999, 2999, 8),
+        (8, 8, 8, 5),
+        (8, 3, 5, 10),
+        (4100, 1023, 1025, 16),
+    ];
+    for (blocks, session_steps, chunk_steps, rounds) in cases {
+        let sweep = SweepPlan { chunk_steps, ..SWEEP };
+        let mut server = ServerSession::new(blocks, READS, session_steps, sweep).unwrap();
+        let mut client = Client::new(&server.seed(), blocks);
+        let accepted = count_accepted_rounds(rounds, |round| run_wire_round(&mut client, &mut server, &challenge_for(round)));
+        assert_eq!(accepted, rounds, "blocks {blocks} steps {session_steps} chunk {chunk_steps}");
+    }
+}
+
+#[test]
+fn malformed_window_proofs_are_rejected_without_crashing_server() -> () {
+    for damage in 0..9 {
+        let mut server = ServerSession::new(BLOCKS, READS, 498, SWEEP).unwrap();
+        let mut client = Client::new(&server.seed(), BLOCKS);
+        for round in 0..FILL_ROUNDS {
+            assert_eq!(run_wire_round(&mut client, &mut server, &challenge_for(round)), Ok(()));
+        }
+        let challenge = challenge_for(FILL_ROUNDS);
+        let plan = server.begin_round(&challenge).unwrap();
+        client.run_round(&plan, &challenge);
+        let checks = server.accept_commitment(client.commit(), 16);
+        let mut answer = client.answer(&checks);
+        let window = &mut answer.window;
+        assert_eq!(window.old_edges.len(), 1);
+        match damage {
+            0 => window.untouched[0][0] ^= 1,
+            1 => window.old_rewritten[0][0] ^= 1,
+            2 => window.new_rewritten[0][0] ^= 1,
+            3 => window.untouched.push(window.untouched[0]),
+            4 => {
+                window.untouched.pop();
+            }
+            5 => window.new_rewritten.push(window.new_rewritten[0]),
+            6 => {
+                window.old_rewritten.pop();
+            }
+            7 => window.old_edges[0].truncate(3),
+            _ => window.new_edges.push(window.new_edges[0].clone()),
+        }
+        let verdict = catch_unwind(AssertUnwindSafe(|| server.verify(&answer)));
+        assert!(matches!(verdict, Ok(Err(_))), "damage {damage}");
+    }
 }
