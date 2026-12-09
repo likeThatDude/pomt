@@ -1,14 +1,12 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use proto::merkle::{HashTree, LEAF_BLOCKS, build_arena_tree, collect_multiproof, hash_node, leaf_blocks, multiproof_reaches_root};
 use proto::protocol::{
-    Answer, BlockHistory, Bracket, Checks, Client, Commitment, EntryKey, EntryOpening, LeafOpening, LeafProof, Provenance,
-    RoundPlan, ServerSession, Source, StepLeaf, StepProof, SweepPlan, TreeProofs, collect_claims, hash_entry, hash_step,
-    initial_state,
+    Answer, Checks, Client, Commitment, LeafOpening, LeafProof, RoundPlan, ServerSession, StepProof, SweepPlan, TreeProofs, TreeSide,
+    collect_claims, initial_state, written_before,
 };
-use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key};
+use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_write};
 
 const BLOCKS: u64 = 3000;
 const STEPS: u32 = 500;
@@ -42,14 +40,6 @@ fn run_client_round(client: &mut Client, server: &mut ServerSession, server_chal
     server.verify(&answer)
 }
 
-fn run_attacker_round(attacker: &mut FrozenAttacker, server: &mut ServerSession, challenge: &Seed, leaf_checks: usize) -> Result<(), String> {
-    let plan = server.begin_round(challenge)?;
-    let checks = server.accept_commitment(attacker.compute_round(&plan, challenge), 16, leaf_checks);
-    let verdict = server.verify(&attacker.answer(&checks));
-    attacker.finish_round();
-    verdict
-}
-
 fn count_accepted_rounds(rounds: u32, mut play: impl FnMut(u32) -> Result<(), String>) -> u32 {
     let mut accepted = 0;
     for round in 0..rounds {
@@ -61,44 +51,53 @@ fn count_accepted_rounds(rounds: u32, mut play: impl FnMut(u32) -> Result<(), St
     accepted
 }
 
-struct FrozenAttacker {
+struct Attacker {
     arena: Arena,
-    tree: HashTree,
-    publish_writes: bool,
     honest_reads: bool,
+    publish_writes: bool,
+    tamper_outside_window: bool,
+    garbage_window: bool,
     end_arena: Option<Arena>,
-    end_tree: Option<HashTree>,
     final_state: State,
     start_state: State,
     key: u64,
     plan: RoundPlan,
-    records: Vec<(State, u64, Block)>,
-    sorted: Vec<EntryKey>,
-    transcript: Option<HashTree>,
-    sorted_tree: Option<HashTree>,
+    records: Vec<Block>,
 }
 
-impl FrozenAttacker {
-    fn new(arena: Arena, seed: &Seed) -> FrozenAttacker {
-        let tree = build_arena_tree(&arena);
-        FrozenAttacker {
-            arena,
-            tree,
-            publish_writes: false,
+impl Attacker {
+    fn new(seed: &Seed) -> Attacker {
+        Attacker {
+            arena: Arena::zeroed(BLOCKS),
             honest_reads: false,
+            publish_writes: false,
+            tamper_outside_window: false,
+            garbage_window: false,
             end_arena: None,
-            end_tree: None,
             final_state: initial_state(seed),
             start_state: initial_state(seed),
             key: 0,
             plan: RoundPlan {
-                kind: StepKind::Session { reads: READS },
+                kind: StepKind::Session { reads: READS, start: 0 },
                 steps: STEPS,
             },
             records: Vec::new(),
-            sorted: Vec::new(),
-            transcript: None,
-            sorted_tree: None,
+        }
+    }
+
+    fn published(&self) -> &Arena {
+        if self.publish_writes { self.end_arena.as_ref().unwrap() } else { &self.arena }
+    }
+
+    fn written_now(&self, addr: u64, step: u32) -> bool {
+        self.honest_reads && written_before(addr, step, &self.plan, BLOCKS)
+    }
+
+    fn value_at(&self, addr: u64, step: u32) -> Block {
+        if self.written_now(addr, step) {
+            self.end_arena.as_ref().unwrap().blocks()[addr as usize]
+        } else {
+            self.arena.blocks()[addr as usize]
         }
     }
 
@@ -107,138 +106,79 @@ impl FrozenAttacker {
         self.start_state = absorb_challenge(&self.final_state, challenge);
         self.key = round_key(challenge);
         self.records.clear();
-        let mask = self.arena.block_count();
-        let mut state = self.start_state;
         let mut working = self.arena.clone();
+        let mut state = self.start_state;
         for j in 0..plan.steps {
             let source = if self.honest_reads { &working } else { &self.arena };
             let (w, _, new) = plan_step_core(
                 &plan.kind,
                 j,
                 &mut state,
-                mask,
+                BLOCKS,
                 self.key,
                 |a| Some(source.blocks()[a as usize]),
                 |w| Some(source.blocks()[w as usize]),
             )
             .unwrap();
             working.set_block(w, new);
-            self.records.push((state, w, new));
+            self.records.push(new);
         }
         self.final_state = state;
-        self.transcript = Some(HashTree::from_leaves(
-            self.records
-                .iter()
-                .enumerate()
-                .map(|(j, (s, w, new))| hash_step(j as u32, s, *w, new))
-                .collect(),
-        ));
-        self.sorted = self.records.iter().enumerate().map(|(j, r)| (r.1, j as u32)).collect();
-        self.sorted.sort_unstable();
-        self.sorted_tree = Some(HashTree::from_leaves(
-            self.sorted
-                .iter()
-                .enumerate()
-                .map(|(p, &(a, s))| hash_entry(p as u32, a, s))
-                .collect(),
-        ));
-        let mut end_arena = self.arena.clone();
-        for (_, w, new) in &self.records {
-            end_arena.set_block(*w, *new);
+        self.end_arena = Some(working);
+        if self.garbage_window {
+            self.publish_garbage_window();
         }
-        let end_tree = build_arena_tree(&end_arena);
-        let arena_root = if self.publish_writes { end_tree.root() } else { self.tree.root() };
-        self.end_arena = Some(end_arena);
-        self.end_tree = Some(end_tree);
+        let mut working = self.end_arena.take().unwrap();
+        if self.tamper_outside_window {
+            let outside = (plan.kind.window_start() + plan.steps as u64 + 10) % BLOCKS;
+            working.set_block(outside, [0xAA; 64]);
+        }
+        self.end_arena = Some(working);
         Commitment {
             final_state: self.final_state,
-            transcript_root: self.transcript.as_ref().unwrap().root(),
-            sorted_root: self.sorted_tree.as_ref().unwrap().root(),
-            arena_root,
+            arena_root: build_arena_tree(self.published()).root(),
         }
+    }
+
+    fn publish_garbage_window(&mut self) {
+        let last = self.plan.steps - 1;
+        for j in 0..last {
+            let w = self.plan.kind.write_position(j, BLOCKS);
+            let garbage = [(j % 251) as u8 + 1; 64];
+            self.end_arena.as_mut().unwrap().set_block(w, garbage);
+            self.records[j as usize] = garbage;
+        }
+        let mut state = state_after_write(&self.records[last as usize - 1]);
+        let (w, _, new) = plan_step_core(
+            &self.plan.kind,
+            last,
+            &mut state,
+            BLOCKS,
+            self.key,
+            |a| Some(self.value_at(a, last)),
+            |w| Some(self.value_at(w, last)),
+        )
+        .unwrap();
+        self.end_arena.as_mut().unwrap().set_block(w, new);
+        self.records[last as usize] = new;
+        self.final_state = state;
     }
 
     fn finish_round(&mut self) {
         if self.publish_writes {
             self.arena = self.end_arena.take().unwrap();
-            self.tree = self.end_tree.take().unwrap();
         }
     }
 
-    fn end_opening(&self, addr: u64) -> LeafOpening {
-        if !self.publish_writes {
-            return self.static_opening(addr);
-        }
-        let leaf = addr / LEAF_BLOCKS as u64;
+    fn opening(&self, side: TreeSide, leaf: u64) -> LeafOpening {
+        let source = match side {
+            TreeSide::Old => &self.arena,
+            TreeSide::New => self.published(),
+        };
         LeafOpening {
+            side,
             leaf,
-            blocks: leaf_blocks(self.end_arena.as_ref().unwrap(), leaf).to_vec(),
-        }
-    }
-
-    fn last_writer(&self, addr: u64) -> Option<StepLeaf> {
-        let p = self.sorted.partition_point(|&k| k < (addr, self.plan.steps));
-        if p > 0 && self.sorted[p - 1].0 == addr {
-            Some(self.step_leaf(self.sorted[p - 1].1))
-        } else {
-            None
-        }
-    }
-
-    fn step_leaf(&self, index: u32) -> StepLeaf {
-        let (state_after, w, new) = self.records[index as usize];
-        StepLeaf {
-            index,
-            state_after,
-            w,
-            new,
-        }
-    }
-
-    fn entry(&self, position: usize) -> EntryOpening {
-        let (addr, step) = self.sorted[position];
-        EntryOpening {
-            position: position as u32,
-            addr,
-            step,
-        }
-    }
-
-    fn bracket(&self, target: EntryKey) -> Bracket {
-        let p = self.sorted.partition_point(|&k| k < target);
-        Bracket {
-            below: if p > 0 { Some(self.entry(p - 1)) } else { None },
-            above: if p < self.sorted.len() { Some(self.entry(p)) } else { None },
-        }
-    }
-
-    fn static_opening(&self, addr: u64) -> LeafOpening {
-        let leaf = addr / LEAF_BLOCKS as u64;
-        LeafOpening {
-            leaf,
-            blocks: leaf_blocks(&self.arena, leaf).to_vec(),
-        }
-    }
-
-    fn static_provenance(&self, addr: u64, step: u32) -> Provenance {
-        let p = self.sorted.partition_point(|&k| k < (addr, step));
-        let in_round = p > 0 && self.sorted[p - 1].0 == addr;
-        Provenance {
-            bracket: self.bracket((addr, step)),
-            source: if self.honest_reads && in_round {
-                Source::InRound(self.step_leaf(self.sorted[p - 1].1))
-            } else {
-                Source::Start(self.static_opening(addr))
-            },
-        }
-    }
-
-    fn value_at(&self, addr: u64, step: u32) -> Block {
-        let p = self.sorted.partition_point(|&k| k < (addr, step));
-        if self.honest_reads && p > 0 && self.sorted[p - 1].0 == addr {
-            self.records[self.sorted[p - 1].1 as usize].2
-        } else {
-            self.arena.blocks()[addr as usize]
+            blocks: leaf_blocks(source, leaf).to_vec(),
         }
     }
 
@@ -247,13 +187,14 @@ impl FrozenAttacker {
             .steps
             .iter()
             .map(|&j| {
-                let mut state = if j == 0 { self.start_state } else { self.records[j as usize - 1].0 };
+                let w = self.plan.kind.write_position(j, BLOCKS);
+                let mut state = if j == 0 { self.start_state } else { state_after_write(&self.records[j as usize - 1]) };
                 let mut addrs = Vec::new();
                 plan_step_core(
                     &self.plan.kind,
                     j,
                     &mut state,
-                    self.arena.block_count(),
+                    BLOCKS,
                     self.key,
                     |a| {
                         addrs.push(a);
@@ -261,15 +202,19 @@ impl FrozenAttacker {
                     },
                     |w| Some(self.value_at(w, j)),
                 );
-                let w = self.records[j as usize].1;
+                let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, BLOCKS)) };
                 StepProof {
                     index: j,
-                    before: if j == 0 { None } else { Some(self.step_leaf(j - 1)) },
-                    reads: addrs.iter().map(|&a| self.static_provenance(a, j)).collect(),
-                    old: self.static_provenance(w, j),
-                    after: self.step_leaf(j),
-                    write_bracket: self.bracket((w, j + 1)),
-                    final_leaf: Some(self.end_opening(w)),
+                    before: previous.map(|p| self.opening(TreeSide::New, p / LEAF_BLOCKS as u64)),
+                    reads: addrs
+                        .iter()
+                        .map(|&a| {
+                            let side = if self.written_now(a, j) { TreeSide::New } else { TreeSide::Old };
+                            self.opening(side, a / LEAF_BLOCKS as u64)
+                        })
+                        .collect(),
+                    old: self.opening(TreeSide::Old, w / LEAF_BLOCKS as u64),
+                    after: self.opening(TreeSide::New, w / LEAF_BLOCKS as u64),
                 }
             })
             .collect();
@@ -278,66 +223,81 @@ impl FrozenAttacker {
             .iter()
             .map(|&leaf| LeafProof {
                 leaf,
-                old: self.static_opening(leaf * LEAF_BLOCKS as u64),
-                new: self.end_opening(leaf * LEAF_BLOCKS as u64),
-                history: (0..LEAF_BLOCKS as u64)
-                    .map(|b| BlockHistory {
-                        bracket: self.bracket((leaf * LEAF_BLOCKS as u64 + b, self.plan.steps)),
-                        writer: if self.publish_writes { self.last_writer(leaf * LEAF_BLOCKS as u64 + b) } else { None },
-                    })
-                    .collect(),
+                old: self.opening(TreeSide::Old, leaf),
+                new: self.opening(TreeSide::New, leaf),
             })
             .collect();
-        let steps: Vec<StepProof> = steps;
-        let leaves: Vec<LeafProof> = leaves;
         let claims = collect_claims(&steps, &leaves).unwrap();
         let keys = |m: &BTreeMap<u64, [u8; 32]>| -> BTreeSet<u64> { m.keys().copied().collect() };
-        let transcript = self.transcript.as_ref().unwrap();
-        let sorted_tree = self.sorted_tree.as_ref().unwrap();
-        let end_tree = if self.publish_writes { self.end_tree.as_ref().unwrap() } else { &self.tree };
-        let leaf_count = self.tree.leaf_count();
+        let old_tree = build_arena_tree(&self.arena);
+        let new_tree = build_arena_tree(self.published());
+        let leaf_count = BLOCKS / LEAF_BLOCKS as u64;
         let proofs = TreeProofs {
-            transcript: collect_multiproof(self.plan.steps as u64, &keys(&claims.transcript), |d, i| transcript.node(d, i)),
-            sorted: collect_multiproof(self.plan.steps as u64, &keys(&claims.sorted), |d, i| sorted_tree.node(d, i)),
-            old_arena: collect_multiproof(leaf_count, &keys(&claims.old_arena), |d, i| self.tree.node(d, i)),
-            new_arena: collect_multiproof(leaf_count, &keys(&claims.new_arena), |d, i| end_tree.node(d, i)),
+            old_arena: collect_multiproof(leaf_count, &keys(&claims.old_arena), |d, i| old_tree.node(d, i)),
+            new_arena: collect_multiproof(leaf_count, &keys(&claims.new_arena), |d, i| new_tree.node(d, i)),
         };
         Answer { steps, leaves, proofs }
     }
 }
 
-#[test]
-fn honest_client_passes_fill_and_session_rounds() -> () {
-    let (mut client, mut server) = start_session();
-    let accepted = count_accepted_rounds(FILL_ROUNDS + 3, |round| {
-        let challenge = challenge_for(round);
-        run_client_round(&mut client, &mut server, &challenge, &challenge)
-    });
-    assert_eq!(accepted, FILL_ROUNDS + 3);
+fn run_attacker_round(attacker: &mut Attacker, server: &mut ServerSession, challenge: &Seed, leaf_checks: usize) -> Result<(), String> {
+    let plan = server.begin_round(challenge)?;
+    let checks = server.accept_commitment(attacker.compute_round(&plan, challenge), 16, leaf_checks);
+    let verdict = server.verify(&attacker.answer(&checks));
+    attacker.finish_round();
+    verdict
+}
+
+fn honest_attacker(seed: &Seed) -> Attacker {
+    let mut attacker = Attacker::new(seed);
+    attacker.honest_reads = true;
+    attacker.publish_writes = true;
+    attacker
 }
 
 #[test]
-fn server_schedules_two_fill_passes_before_session() -> () {
+fn honest_client_passes_fill_and_session_rounds() -> () {
+    let (mut client, mut server) = start_session();
+    let accepted = count_accepted_rounds(FILL_ROUNDS + 12, |round| {
+        let challenge = challenge_for(round);
+        run_client_round(&mut client, &mut server, &challenge, &challenge)
+    });
+    assert_eq!(accepted, FILL_ROUNDS + 12);
+}
+
+#[test]
+fn honest_attacker_model_matches_the_real_client() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    let accepted = count_accepted_rounds(FILL_ROUNDS + 8, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
+    assert_eq!(accepted, FILL_ROUNDS + 8);
+}
+
+#[test]
+fn server_schedules_fill_then_a_sliding_session_window() -> () {
     let mut server = new_server();
     let mut client = Client::new(&server.seed(), BLOCKS);
-    let mut kinds = Vec::new();
-    let mut steps = Vec::new();
-    for round in 0..FILL_ROUNDS + 1 {
+    let mut plans = Vec::new();
+    for round in 0..FILL_ROUNDS + 3 {
         let challenge = challenge_for(round);
         let plan = server.begin_round(&challenge).unwrap();
-        kinds.push(plan.kind);
-        steps.push(plan.steps);
+        plans.push((plan.kind, plan.steps));
         client.run_round(&plan, &challenge);
         let checks = server.accept_commitment(client.commit(), 4, 4);
         server.verify(&client.answer(&checks)).unwrap();
     }
-    let expected: Vec<StepKind> = (0..3u64)
-        .map(|r| StepKind::Sweep { refs: 8, start: r * 1024 })
-        .chain((0..3u64).map(|r| StepKind::Sweep { refs: 4, start: r * 1024 }))
-        .chain(std::iter::once(StepKind::Session { reads: READS }))
-        .collect();
-    assert_eq!(kinds, expected);
-    assert_eq!(steps, vec![1024, 1024, 952, 1024, 1024, 952, STEPS]);
+    let expected = vec![
+        (StepKind::Sweep { refs: 8, start: 0 }, 1024),
+        (StepKind::Sweep { refs: 8, start: 1024 }, 1024),
+        (StepKind::Sweep { refs: 8, start: 2048 }, 952),
+        (StepKind::Sweep { refs: 4, start: 0 }, 1024),
+        (StepKind::Sweep { refs: 4, start: 1024 }, 1024),
+        (StepKind::Sweep { refs: 4, start: 2048 }, 952),
+        (StepKind::Session { reads: READS, start: 0 }, STEPS),
+        (StepKind::Session { reads: READS, start: 500 }, STEPS),
+        (StepKind::Session { reads: READS, start: 1000 }, STEPS),
+    ];
+    assert_eq!(plans, expected);
 }
 
 #[test]
@@ -347,8 +307,6 @@ fn next_round_cannot_start_before_previous_is_verified() -> () {
     server.accept_commitment(
         Commitment {
             final_state: [0u8; 64],
-            transcript_root: [0u8; 32],
-            sorted_root: [0u8; 32],
             arena_root: [0u8; 32],
         },
         4,
@@ -368,7 +326,7 @@ fn precomputed_arena_instead_of_fill_is_rejected() -> () {
 #[test]
 fn frozen_arena_that_never_applies_writes_is_rejected() -> () {
     let mut server = new_server();
-    let mut attacker = FrozenAttacker::new(Arena::zeroed(BLOCKS), &server.seed());
+    let mut attacker = Attacker::new(&server.seed());
     let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
     assert_eq!(accepted, 0);
 }
@@ -376,15 +334,42 @@ fn frozen_arena_that_never_applies_writes_is_rejected() -> () {
 #[test]
 fn freezing_after_honest_fill_is_rejected_in_first_session_round() -> () {
     let mut server = new_server();
-    let mut attacker = FrozenAttacker::new(Arena::zeroed(BLOCKS), &server.seed());
-    attacker.honest_reads = true;
-    attacker.publish_writes = true;
+    let mut attacker = honest_attacker(&server.seed());
     for round in 0..FILL_ROUNDS {
         assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16), Ok(()));
     }
     attacker.honest_reads = false;
     attacker.publish_writes = false;
     assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), 16).is_err());
+}
+
+#[test]
+fn stale_reads_are_rejected_even_when_writes_are_published() -> () {
+    let mut server = new_server();
+    let mut attacker = Attacker::new(&server.seed());
+    attacker.publish_writes = true;
+    let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
+    assert_eq!(accepted, 0);
+}
+
+#[test]
+fn unchanged_arena_root_is_rejected_even_without_leaf_checks() -> () {
+    let mut server = new_server();
+    let mut attacker = Attacker::new(&server.seed());
+    attacker.honest_reads = true;
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(0), 0).is_err());
+}
+
+#[test]
+fn block_changed_outside_the_write_window_is_rejected() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..FILL_ROUNDS {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16), Ok(()));
+    }
+    attacker.tamper_outside_window = true;
+    let all_leaves = (BLOCKS / LEAF_BLOCKS as u64) as usize;
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), all_leaves).is_err());
 }
 
 #[test]
@@ -405,16 +390,14 @@ fn step_zero_cannot_borrow_previous_state() -> () {
     let mut answer = client.answer(&checks);
     let zero = answer.steps.iter().position(|p| p.index == 0).unwrap();
     let last = answer.steps.iter().position(|p| p.index == plan.steps - 1).unwrap();
-    let mut forged = answer.steps[last].after.clone();
-    forged.index = u32::MAX;
-    answer.steps[zero].before = Some(forged);
+    answer.steps[zero].before = Some(answer.steps[last].after.clone());
     let verdict = catch_unwind(AssertUnwindSafe(|| server.verify(&answer)));
     assert!(matches!(verdict, Ok(Err(_))));
 }
 
 #[test]
-fn truncated_proof_vectors_are_rejected_without_crashing_server() -> () {
-    for damage in 0..4 {
+fn malformed_proofs_are_rejected_without_crashing_server() -> () {
+    for damage in 0..5 {
         let (mut client, mut server) = start_session();
         let challenge = challenge_for(0);
         let plan = server.begin_round(&challenge).unwrap();
@@ -423,10 +406,17 @@ fn truncated_proof_vectors_are_rejected_without_crashing_server() -> () {
         let mut answer = client.answer(&checks);
         let with_reads = answer.steps.iter().position(|p| !p.reads.is_empty()).unwrap();
         match damage {
-            0 => answer.leaves[0].history.clear(),
-            1 => answer.leaves[0].new.blocks.truncate(1),
-            2 => answer.steps[with_reads].reads.truncate(1),
-            _ => answer.proofs.transcript.push([0u8; 32]),
+            0 => answer.leaves[0].new.blocks.truncate(1),
+            1 => answer.steps[with_reads].reads.truncate(1),
+            2 => answer.proofs.old_arena.push([0u8; 32]),
+            3 => answer.steps[0].after.side = TreeSide::Old,
+            _ => {
+                let opening = &mut answer.steps[with_reads].reads[0];
+                opening.side = match opening.side {
+                    TreeSide::Old => TreeSide::New,
+                    TreeSide::New => TreeSide::Old,
+                };
+            }
         }
         let verdict = catch_unwind(AssertUnwindSafe(|| server.verify(&answer)));
         assert!(matches!(verdict, Ok(Err(_))), "damage {damage}");
@@ -434,32 +424,30 @@ fn truncated_proof_vectors_are_rejected_without_crashing_server() -> () {
 }
 
 #[test]
-fn single_path_of_wrong_depth_does_not_reach_root() -> () {
-    let honest_one = [1u8; 32];
-    let forged_one = [2u8; 32];
-    let filler = [3u8; 32];
-    let left = hash_node(&filler, &forged_one);
-    let root = hash_node(&left, &honest_one);
-    assert!(proto::merkle::path_reaches_root(&root, 1, 2, honest_one, &[left]));
-    assert!(!proto::merkle::path_reaches_root(&root, 1, 2, forged_one, &[filler, honest_one]));
-    assert!(!proto::merkle::path_reaches_root(&root, 3, 2, forged_one, &[filler]));
+fn server_rejects_bad_arena_and_round_sizes() -> () {
+    assert!(ServerSession::new(3001, READS, STEPS, SWEEP).is_err());
+    assert!(ServerSession::new(0, READS, STEPS, SWEEP).is_err());
+    assert!(ServerSession::new(3000, READS, 0, SWEEP).is_err());
+    assert!(ServerSession::new(3000, READS, 3001, SWEEP).is_err());
 }
 
 #[test]
-fn stale_reads_are_rejected_even_when_writes_are_published() -> () {
-    let mut server = new_server();
-    let mut attacker = FrozenAttacker::new(Arena::zeroed(BLOCKS), &server.seed());
-    attacker.publish_writes = true;
-    let accepted = count_accepted_rounds(5, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16));
-    assert_eq!(accepted, 0);
-}
-
-#[test]
-fn unchanged_arena_root_is_rejected_even_without_leaf_checks() -> () {
-    let mut server = new_server();
-    let mut attacker = FrozenAttacker::new(Arena::zeroed(BLOCKS), &server.seed());
-    attacker.honest_reads = true;
-    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(0), 0).is_err());
+fn same_leaf_opened_with_two_contents_is_rejected() -> () {
+    let opening = |first: u8| LeafOpening {
+        side: TreeSide::Old,
+        leaf: 7,
+        blocks: vec![[first; 64], [0u8; 64], [0u8; 64], [0u8; 64]],
+    };
+    let proof = |old: LeafOpening| LeafProof {
+        leaf: 7,
+        new: LeafOpening {
+            side: TreeSide::New,
+            ..opening(1)
+        },
+        old,
+    };
+    assert!(collect_claims(&[], &[proof(opening(1)), proof(opening(1))]).is_some());
+    assert!(collect_claims(&[], &[proof(opening(1)), proof(opening(2))]).is_none());
 }
 
 #[test]
@@ -473,6 +461,14 @@ fn multiproof_rejects_leaf_hidden_at_wrong_depth() -> () {
     assert!(multiproof_reaches_root(&root, 2, &claim(honest_one), &[left]));
     assert!(!multiproof_reaches_root(&root, 2, &claim(forged_one), &[filler, honest_one]));
     assert!(!multiproof_reaches_root(&root, 2, &BTreeMap::from([(3u64, forged_one)]), &[filler]));
+}
+
+#[test]
+fn multiproof_rejects_index_beyond_leaf_count() -> () {
+    let twin = [5u8; 32];
+    let root = hash_node(&twin, &twin);
+    assert!(multiproof_reaches_root(&root, 2, &BTreeMap::from([(0u64, twin)]), &[twin]));
+    assert!(!multiproof_reaches_root(&root, 2, &BTreeMap::from([(2u64, twin)]), &[]));
 }
 
 #[test]
@@ -494,32 +490,12 @@ fn multiproof_matches_tree_for_many_index_sets() -> () {
 }
 
 #[test]
-fn same_leaf_opened_with_two_contents_is_rejected() -> () {
-    let opening = |first: u8| LeafOpening {
-        leaf: 7,
-        blocks: vec![[first; 64], [0u8; 64], [0u8; 64], [0u8; 64]],
-    };
-    let proof = |old: LeafOpening| LeafProof {
-        leaf: 7,
-        new: opening(1),
-        old,
-        history: Vec::new(),
-    };
-    assert!(collect_claims(&[], &[proof(opening(1)), proof(opening(1))]).is_some());
-    assert!(collect_claims(&[], &[proof(opening(1)), proof(opening(2))]).is_none());
-}
-
-#[test]
-fn multiproof_rejects_index_beyond_leaf_count() -> () {
-    let twin = [5u8; 32];
-    let root = hash_node(&twin, &twin);
-    assert!(multiproof_reaches_root(&root, 2, &BTreeMap::from([(0u64, twin)]), &[twin]));
-    assert!(!multiproof_reaches_root(&root, 2, &BTreeMap::from([(2u64, twin)]), &[]));
-}
-
-#[test]
-fn server_rejects_block_count_not_multiple_of_leaf() -> () {
-    assert!(ServerSession::new(3001, READS, STEPS, SWEEP).is_err());
-    assert!(ServerSession::new(0, READS, STEPS, SWEEP).is_err());
-    assert!(ServerSession::new(3000, READS, 0, SWEEP).is_err());
+fn garbage_in_write_window_with_honest_last_step_is_rejected() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..FILL_ROUNDS {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round), 16), Ok(()));
+    }
+    attacker.garbage_window = true;
+    assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS), 0).is_err());
 }

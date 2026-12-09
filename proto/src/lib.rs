@@ -237,6 +237,15 @@ pub enum WriteMix {
 
 const WRITE_TWEAK: u64 = 0x5752_4954_455f_5631;
 
+pub fn state_after_write(new: &Block) -> State {
+    let mut next = load_state(new);
+    next[7] ^= WRITE_TWEAK;
+    permute_state(&mut next);
+    let mut state = [0u8; STATE_BYTES];
+    store_state(&mut state, &next);
+    state
+}
+
 #[inline(always)]
 fn write_light(state: &mut State, old: &Block) -> Block {
     let mut input = load_state(state);
@@ -251,9 +260,7 @@ fn write_light(state: &mut State, old: &Block) -> Block {
     }
     let mut new = [0u8; BLOCK_BYTES];
     store_state(&mut new, &next);
-    next[7] ^= WRITE_TWEAK;
-    permute_state(&mut next);
-    store_state(state, &next);
+    *state = state_after_write(&new);
     new
 }
 
@@ -279,6 +286,7 @@ pub fn step_core(
     block_count: u64,
     reads: u32,
     key: u64,
+    w: u64,
     mut read_value: impl FnMut(u64) -> Option<Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
@@ -288,7 +296,6 @@ pub fn step_core(
         let block = read_value(addr)?;
         mix_light(state, &block);
     }
-    let w = address_from(state, 1, block_count);
     let old = old_value(w)?;
     let new = write_light(state, &old);
     Some((w, old, new))
@@ -298,14 +305,24 @@ pub const MAX_SWEEP_REFS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
-    Session { reads: u32 },
+    Session { reads: u32, start: u64 },
     Sweep { refs: u32, start: u64 },
 }
 
 impl StepKind {
+    pub fn window_start(&self) -> u64 {
+        match *self {
+            StepKind::Session { start, .. } | StepKind::Sweep { start, .. } => start,
+        }
+    }
+
+    pub fn write_position(&self, step: u32, block_count: u64) -> u64 {
+        (self.window_start() + step as u64) % block_count
+    }
+
     pub fn reads_at(&self, step: u32) -> u32 {
         match *self {
-            StepKind::Session { reads } => reads,
+            StepKind::Session { reads, .. } => reads,
             StepKind::Sweep { refs, start } => {
                 if start + step as u64 == 0 {
                     0
@@ -358,7 +375,9 @@ pub fn plan_step_core(
     old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     match *kind {
-        StepKind::Session { reads } => step_core(state, block_count, reads, key, read_value, old_value),
+        StepKind::Session { reads, start } => {
+            step_core(state, block_count, reads, key, (start + step as u64) % block_count, read_value, old_value)
+        }
         StepKind::Sweep { refs, start } => sweep_step_core(state, start + step as u64, refs, key, read_value, old_value),
     }
 }
@@ -477,6 +496,7 @@ mod tests {
             arena.block_count(),
             8,
             round_key(&[seed_byte; 32]),
+            seed_byte as u64,
             |a| Some(arena.blocks()[a as usize]),
             |w| Some(arena.blocks()[w as usize]),
         )
