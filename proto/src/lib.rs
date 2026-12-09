@@ -281,6 +281,26 @@ fn write_block(state: &mut State, old: &Block, read_mix: Mix, write_mix: WriteMi
     }
 }
 
+#[inline(always)]
+fn next_read_address(acc: &[u64; 8], block_count: u64) -> u64 {
+    let mut x = 0u64;
+    for (i, word) in acc.iter().enumerate() {
+        x ^= word.rotate_left(i as u32 * 8 + 5);
+    }
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 32;
+    reduce_to_range(x, block_count)
+}
+
+#[inline(always)]
+fn absorb_read(acc: &mut [u64; 8], block: &Block, read_index: u32) {
+    for (i, word) in acc.iter_mut().enumerate() {
+        let turn = (7 * read_index + 1 + 8 * i as u32) % 64;
+        *word = word.wrapping_add(read_word(block, i).rotate_left(turn));
+    }
+}
+
 pub fn step_core(
     state: &mut State,
     block_count: u64,
@@ -291,11 +311,13 @@ pub fn step_core(
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     apply_round_key(state, key);
-    for _ in 0..reads {
-        let addr = address_from(state, 0, block_count);
-        let block = read_value(addr)?;
-        mix_light(state, &block);
+    let mut acc = load_state(state);
+    for k in 0..reads {
+        let block = read_value(next_read_address(&acc, block_count))?;
+        absorb_read(&mut acc, &block, k);
     }
+    permute_state(&mut acc);
+    store_state(state, &acc);
     let old = old_value(w)?;
     let new = write_light(state, &old);
     Some((w, old, new))
