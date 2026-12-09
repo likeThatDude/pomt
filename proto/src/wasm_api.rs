@@ -1,0 +1,112 @@
+use std::sync::Mutex;
+
+use crate::driver::{ClientDriver, DriverOutcome};
+use crate::{Mix, WriteMix, fill_arena, run_steps_with_write};
+
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    fn host_now_ms() -> f64;
+}
+
+fn browser_now_ms() -> f64 {
+    unsafe { host_now_ms() }
+}
+
+static DRIVER: Mutex<Option<ClientDriver>> = Mutex::new(None);
+static INBOX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static OUTBOX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_inbox(len: u32) -> *mut u8 {
+    let mut inbox = INBOX.lock().unwrap();
+    inbox.clear();
+    inbox.resize(len as usize, 0);
+    inbox.as_mut_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_outbox_ptr() -> *const u8 {
+    OUTBOX.lock().unwrap().as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_outbox_len() -> u32 {
+    OUTBOX.lock().unwrap().len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_memory_mb() -> u32 {
+    DRIVER.lock().unwrap().as_ref().map_or(0, |d| (d.memory_bytes() >> 20) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_last_steps_ms() -> f64 {
+    DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_steps_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_last_commit_ms() -> f64 {
+    DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_commit_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_handle() -> i32 {
+    let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
+    let mut guard = DRIVER.lock().unwrap();
+    let driver = guard.get_or_insert_with(|| ClientDriver::with_clock(browser_now_ms));
+    let mut outbox = OUTBOX.lock().unwrap();
+    match driver.handle_server_bytes(&inbox) {
+        Ok(DriverOutcome::Idle) => {
+            outbox.clear();
+            0
+        }
+        Ok(DriverOutcome::Reply(bytes)) => {
+            *outbox = bytes;
+            1
+        }
+        Ok(DriverOutcome::Finished { accepted, detail }) => {
+            *outbox = detail.into_bytes();
+            *guard = None;
+            if accepted { 2 } else { 3 }
+        }
+        Err(error) => {
+            *outbox = error.into_bytes();
+            -1
+        }
+    }
+}
+
+static BENCH_ARENA: Mutex<Option<crate::Arena>> = Mutex::new(None);
+static BENCH_STATE: Mutex<[u8; 64]> = Mutex::new([5u8; 64]);
+
+fn mix_from_code(code: u32) -> (Mix, WriteMix) {
+    match code {
+        0 => (Mix::ChaseOnly, WriteMix::Light),
+        1 => (Mix::Light, WriteMix::Light),
+        2 => (Mix::Light, WriteMix::Blake3),
+        _ => (Mix::Blake3, WriteMix::Blake3),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_fill(log_blocks: u32) -> u32 {
+    let arena = fill_arena(&[42u8; 32], log_blocks);
+    let first = arena.block(0)[0] as u32;
+    *BENCH_ARENA.lock().unwrap() = Some(arena);
+    first
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_run(steps: u32, reads: u32, mode: u32) -> u32 {
+    let (mix, write_mix) = mix_from_code(mode);
+    let mut guard = BENCH_ARENA.lock().unwrap();
+    let arena = guard.as_mut().unwrap();
+    let mut state = BENCH_STATE.lock().unwrap();
+    *state = run_steps_with_write(arena, *state, steps as u64, reads, mix, write_mix);
+    state[0] as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_free() {
+    *BENCH_ARENA.lock().unwrap() = None;
+}

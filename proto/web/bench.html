@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>PoW memory bench</title></head>
+<body>
+<h3>PoW memory bench</h3>
+<label>Массив: <select id="size"><option value="22">256 MB</option><option value="23">512 MB</option><option value="24" selected>1 GB</option></select></label>
+<label><input type="checkbox" id="nosimd"> без SIMD</label>
+<button id="start">Запустить</button>
+<pre id="out"></pre>
+<script type="module">
+import { runWasmBench } from "./bench.mjs";
+const out = document.getElementById("out");
+const log = (line) => { out.textContent += line + "\n"; console.log("[bench] " + line); };
+document.getElementById("start").onclick = async () => {
+  log(navigator.userAgent);
+  const file = document.getElementById("nosimd").checked ? "./proto_nosimd.wasm" : "./proto.wasm";
+  log("module " + file);
+  const bytes = await (await fetch(file)).arrayBuffer();
+  try {
+    await runWasmBench(bytes, Number(document.getElementById("size").value), log);
+    log("DONE");
+  } catch (e) {
+    log("ERROR " + e);
+  }
+};
+</script>
+</body>
+</html>
