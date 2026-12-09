@@ -8,7 +8,9 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use proto::StepKind;
 use proto::protocol::{ServerSession, SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, ServerMessage, decode_client, encode_server};
@@ -277,8 +279,17 @@ async fn main() {
         active: AtomicUsize::new(0),
         next_id: AtomicU64::new(1),
     });
-    let router = Router::new()
-        .route("/ws", get(upgrade))
+    let mut router = Router::new().route("/ws", get(upgrade));
+    if let Ok(dir) = std::env::var("REPORT_DIR") {
+        std::fs::create_dir_all(&dir).expect("cannot create REPORT_DIR");
+        println!("test reports are saved to {dir}");
+        let reports = Router::new()
+            .route("/report", post(save_report))
+            .layer(DefaultBodyLimit::max(MAX_REPORT_BYTES))
+            .with_state(Arc::new(ReportDir { dir, next: AtomicU64::new(1) }));
+        router = router.merge(reports);
+    }
+    let router = router
         .fallback_service(ServeDir::new(web_dir))
         .with_state(app);
     if std::env::var("TLS").is_ok() {
@@ -286,5 +297,25 @@ async fn main() {
     } else {
         let listener = tokio::net::TcpListener::bind(bind).await.expect("cannot bind");
         axum::serve(listener, router).await.unwrap();
+    }
+}
+
+const MAX_REPORT_BYTES: usize = 256 * 1024;
+
+struct ReportDir {
+    dir: String,
+    next: AtomicU64,
+}
+
+async fn save_report(State(reports): State<Arc<ReportDir>>, body: String) -> StatusCode {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let number = reports.next.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{}/{stamp}-{number}.txt", reports.dir);
+    match tokio::fs::write(&path, body).await {
+        Ok(()) => {
+            println!("test report saved: {path}");
+            StatusCode::NO_CONTENT
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

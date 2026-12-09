@@ -24,6 +24,15 @@ const log = document.getElementById("log");
 const summary = document.getElementById("summary");
 const lines = [];
 function write(line) { lines.push(line); log.textContent = lines.join("\n"); }
+let reportSent = false;
+function sendReport() {
+  if (reportSent) return;
+  reportSent = true;
+  const text = [document.title, summary.textContent, ...lines].join("\n");
+  fetch("/report", { method: "POST", body: text })
+    .then(r => write(r.ok ? "отчёт отправлен на сервер" : `отчёт не отправлен: ${r.status}`))
+    .catch(() => write("отчёт не отправлен: нет связи"));
+}
 document.getElementById("start").onclick = () => {
   document.getElementById("start").disabled = true;
   write(navigator.userAgent);
@@ -47,9 +56,11 @@ document.getElementById("start").onclick = () => {
       const total = ((performance.now() - started) / 1000).toFixed(1);
       summary.textContent = (m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО") + ` за ${total} с`;
       write(`ИТОГ: ${m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО"} | ${m.text}`);
+      setTimeout(sendReport, 0);
       write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт сессии ${(sessionMs / 1000).toFixed(2)} с, раундов ${rounds}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% дедлайна`);
     } else if (m.type === "error" || m.type === "status") {
       write(`${m.type === "error" ? "ОШИБКА" : "статус"}: ${m.text}`);
+      if (m.type === "error") setTimeout(sendReport, 0);
     }
   };
   const module = document.getElementById("nosimd").checked ? "proto_nosimd.wasm" : "proto.wasm";
