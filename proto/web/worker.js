@@ -1,7 +1,9 @@
 let api = null;
 
+const traffic = { sent: 0, received: 0 };
+
 function post(type, payload) {
-  self.postMessage({ type, ...payload });
+  self.postMessage({ type, ...payload, traffic: { ...traffic } });
 }
 
 function challengeAt(bytes, offset) {
@@ -37,7 +39,14 @@ async function run(url, module) {
       ws.close();
     }
   };
-  ws.onmessage = (event) => guarded(() => handle(new Uint8Array(event.data)));
+  ws.onmessage = (event) => {
+    traffic.received += event.data.byteLength;
+    guarded(() => handle(new Uint8Array(event.data)));
+  };
+  const send = (bytes) => {
+    traffic.sent += bytes.length;
+    ws.send(bytes);
+  };
   const outbox = () => new Uint8Array(api.memory.buffer, api.pow_outbox_ptr(), api.pow_outbox_len()).slice();
   const finish = (code, out) => {
     if (code === 2 || code === 3) {
@@ -57,7 +66,7 @@ async function run(url, module) {
     const ms = performance.now() - t0;
     const out = outbox();
     if (code === 1) {
-      ws.send(out);
+      send(out);
       reportRound(challenge, ms);
     }
     finish(code, out);
@@ -76,7 +85,7 @@ async function run(url, module) {
     const ms = performance.now() - t0;
     const out = outbox();
     if (code === 1 || code === 4) {
-      ws.send(out);
+      send(out);
     }
     if (tag === 1) {
       post("status", { text: `подготовка ${ms.toFixed(0)} мс, память ${api.pow_memory_mb()} МБ` });

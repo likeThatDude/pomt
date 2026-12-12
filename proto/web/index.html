@@ -47,6 +47,8 @@
   .phase .value small { font-size: 13px; font-weight: 400; color: var(--text-secondary); }
   .phase .name { font-size: 12px; color: var(--text-secondary); }
   .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .traffic { font-size: 13px; color: var(--text-secondary); margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .traffic b { color: var(--text-primary); }
   .timeline { display: flex; height: 12px; gap: 2px; margin-top: 10px; background: var(--surface-0); border-radius: 4px; }
   .timeline div { border-radius: 4px; min-width: 0; }
   .legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 4px; }
@@ -112,6 +114,7 @@
     <div class="phase"><div class="value"><span id="t-session">0,0</span> <small>с</small></div><div class="name"><span class="swatch" style="background:var(--series-2)"></span>удержание</div></div>
     <div class="phase"><div class="value"><span id="t-total">0,0</span> <small>с</small></div><div class="name">всего</div></div>
   </div>
+  <div class="traffic" id="traffic">Трафик: ↑ отправлено <b id="t-sent">0,00</b> МБ · ↓ получено <b id="t-recv">0,00</b> МБ</div>
   <div class="timeline"><div id="bar-prep" style="background:var(--axis)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
 </section>
 
@@ -254,6 +257,7 @@ function drawPhases() {
   }
 }
 const phaseStats = {};
+let lastTraffic = { sent: 0, received: 0 };
 function resetPhaseStats() {
   for (const kind of ["fill", "hold"]) {
     phaseStats[kind] = { rounds: 0, computeSum: 0, computeMax: 0, netRounds: 0, netSum: 0, netMax: 0, totalMax: 0, worstShare: 0 };
@@ -290,6 +294,9 @@ document.getElementById("start").onclick = () => {
   reportSent = false;
   roundsData.length = 0;
   resetPhaseStats();
+  lastTraffic = { sent: 0, received: 0 };
+  document.getElementById("t-sent").textContent = "0,00";
+  document.getElementById("t-recv").textContent = "0,00";
   Object.assign(phaseMarks, { start: performance.now(), fill: 0, session: 0, end: 0 });
   const phaseTimer = setInterval(drawPhases, 200);
   drawPhases();
@@ -319,6 +326,12 @@ document.getElementById("start").onclick = () => {
   };
   worker.onmessage = (e) => {
     const m = e.data;
+    if (m.traffic) {
+      lastTraffic = m.traffic;
+      const mb = (bytes) => (bytes / 1048576).toFixed(2).replace(".", ",");
+      document.getElementById("t-sent").textContent = mb(m.traffic.sent);
+      document.getElementById("t-recv").textContent = mb(m.traffic.received);
+    }
     if (m.type === "round") {
       if (!phaseMarks.fill) phaseMarks.fill = performance.now() - m.computeMs;
       if (m.kind !== "заполнение" && !phaseMarks.session) phaseMarks.session = performance.now() - m.computeMs;
@@ -353,6 +366,7 @@ document.getElementById("start").onclick = () => {
       if (m.accepted) setStatus("good", "✓", `ПРИНЯТО за ${total} с`, `${rounds} раундов, опозданий ${late}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% срока`);
       else setStatus("bad", "✕", `ОТКЛОНЕНО за ${total} с`, m.text);
       write(`ИТОГ: ${m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО"} | ${m.text}`);
+      write(`трафик: отправлено ${(lastTraffic.sent / 1048576).toFixed(2)} МБ, получено ${(lastTraffic.received / 1048576).toFixed(2)} МБ`);
       write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт сессии ${(sessionMs / 1000).toFixed(2)} с, раундов ${rounds}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% дедлайна`);
       finish();
     } else if (m.type === "error" || m.type === "status") {
