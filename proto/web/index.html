@@ -26,7 +26,7 @@
   #start { font-size: 17px; font-weight: 600; padding: 10px 22px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; margin-left: auto; }
   #start:disabled { opacity: .5; }
   .extra { font-size: 13px; color: var(--text-secondary); }
-  .settings { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .settings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   .settings label { display: flex; flex-direction: column; justify-content: space-between; gap: 4px; font-size: 12px; color: var(--text-secondary); }
   .settings input { font-size: 15px; padding: 7px 9px; border-radius: 10px; border: 1px solid var(--grid); background: var(--surface-1); color: var(--text-primary); width: 100%; }
   #status { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; }
@@ -48,8 +48,11 @@
   .phase .value small { font-size: 13px; font-weight: 400; color: var(--text-secondary); }
   .phase .name { font-size: 12px; color: var(--text-secondary); }
   .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-  .traffic { font-size: 13px; color: var(--text-secondary); margin-top: 8px; font-variant-numeric: tabular-nums; }
-  .traffic b { color: var(--text-primary); }
+  .stats .wide { grid-column: 1 / -1; }
+  .traffic { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .traffic .value { font-size: 30px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .traffic .name { font-size: 12px; color: var(--text-secondary); }
+  .traffic .rate { font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
   .timeline { display: flex; height: 12px; gap: 2px; margin-top: 10px; background: var(--surface-0); border-radius: 4px; }
   .timeline div { border-radius: 4px; min-width: 0; }
   .legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 4px; }
@@ -92,8 +95,10 @@
   <div class="settings">
     <label>Удержание, с<input type="number" id="hold_s" data-param="hold_s" min="5" max="300" placeholder="сервер"></label>
     <label>Срок раунда заполнения, мс<input type="number" id="fill_ms" data-param="fill_ms" min="50" max="10000" placeholder="сервер"></label>
-    <label>Срок раунда удержания, мс<input type="number" id="hold_ms" data-param="hold_ms" min="50" max="10000" placeholder="сервер"></label>
-    <label>Можно опозданий за проверку<input type="number" id="misses" data-param="misses" min="0" max="1000" placeholder="0"></label>
+    <label>Окно ответа: от, мс<input type="number" id="window_min_ms" data-param="window_min_ms" min="20" max="2000" placeholder="сервер"></label>
+    <label>до, мс<input type="number" id="window_max_ms" data-param="window_max_ms" min="20" max="2000" placeholder="сервер"></label>
+    <label>Плата за окно<input type="number" id="fee" data-param="fee" min="0" max="10" step="0.1" placeholder="сервер"></label>
+    <label>Растяжение не больше, ×<input type="number" id="stretch_max" data-param="stretch_max" min="1" max="5" step="0.1" placeholder="сервер"></label>
   </div>
 </section>
 
@@ -103,6 +108,12 @@
 </section>
 
 <section class="stats">
+  <div class="card wide" id="stat-traffic"><p class="title">Трафик</p>
+    <div class="traffic">
+      <div><div class="value">↑ <span id="t-sent">0,00</span></div><div class="name">отправлено, МБ</div><div class="rate"><span id="t-sent-rate">0</span> КБ/с</div></div>
+      <div><div class="value">↓ <span id="t-recv">0,00</span></div><div class="name">получено, МБ</div><div class="rate"><span id="t-recv-rate">0</span> КБ/с</div></div>
+    </div>
+  </div>
   <div class="card stat" id="stat-fill"><p class="title"><span class="swatch" style="background:var(--series-1)"></span>Заполнение</p><div class="stat-body">ещё не начато</div></div>
   <div class="card stat" id="stat-hold"><p class="title"><span class="swatch" style="background:var(--series-2)"></span>Удержание</p><div class="stat-body">ещё не начато</div></div>
 </section>
@@ -115,15 +126,14 @@
     <div class="phase"><div class="value"><span id="t-session">0,0</span> <small>с</small></div><div class="name"><span class="swatch" style="background:var(--series-2)"></span>удержание</div></div>
     <div class="phase"><div class="value"><span id="t-total">0,0</span> <small>с</small></div><div class="name">всего</div></div>
   </div>
-  <div class="traffic" id="traffic">Трафик: ↑ отправлено <b id="t-sent">0,00</b> МБ · ↓ получено <b id="t-recv">0,00</b> МБ</div>
   <div class="timeline"><div id="bar-prep" style="background:var(--axis)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
 </section>
 
 <section class="card">
   <p class="title">Время каждого раунда и его срок, мс</p>
-  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание</span><span><span class="swatch" style="background:var(--network)"></span>сеть</span><span><span class="dash"></span>срок раунда: не успел, и проверка отклонена</span></div>
+  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание (мини-раунды)</span><span><span class="swatch" style="background:var(--network)"></span>сеть</span><span><span class="dash"></span>срок раунда заполнения или окно L метки удержания</span></div>
   <div class="chart-wrap" id="viz"><div id="chart"></div><div id="tip"></div></div>
-  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. <b>Удержание</b>: сервер раз за разом присылает новое число, и ответить можно, только если весь массив лежит в памяти. Цветная часть столбика: сколько устройство считало раунд, серая сверху: задержка сети. Пунктир: срок. Чем больше промежуток между ними, тем больше запас.</p>
+  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. <b>Удержание</b>: сервер каждые несколько десятков миллисекунд присылает новое число, устройство отвечает на него меткой, и ответить можно, только если весь массив лежит в памяти. Цветная часть столбика: сколько устройство считало раунд, серая сверху: сеть (у удержания: задержка метки на сервере за вычетом счёта). Пунктир: срок раунда заполнения или окно L для меток удержания. Метка позже окна не валит проверку, но это время не засчитывается, и удержание растягивается.</p>
 </section>
 
 <section class="card">
@@ -208,9 +218,10 @@ function drawChart() {
     const hit = svgNode("rect", { x: x - 1, y: top, width: slot, height: plotH, fill: "transparent" });
     const show = (e) => {
       const tip = document.getElementById("tip");
-      const kind = r.kind === "заполнение" ? "заполнение" : "удержание";
       const net = r.net ?? 0;
-      tip.textContent = `раунд ${r.round}, ${kind}: счёт ${Math.round(r.ms)} + сеть ${Math.round(net)} = ${Math.round(r.ms + net)} мс из ${r.deadline} (${Math.round((r.ms + net) / r.deadline * 100)}%)`;
+      const name = r.kind === "заполнение" ? `раунд ${r.round}, заполнение` : `мини-раунд ${r.round}, удержание`;
+      const limit = r.kind === "заполнение" ? "срока" : "окна";
+      tip.textContent = `${name}: счёт ${Math.round(r.ms)} + сеть ${Math.round(net)} = ${Math.round(r.ms + net)} мс из ${limit} ${r.deadline} (${Math.round((r.ms + net) / r.deadline * 100)}%)`;
       tip.style.display = "block";
       const box = document.getElementById("viz").getBoundingClientRect();
       tip.style.left = Math.max(0, Math.min(e.clientX - box.left + 8, box.width - tip.offsetWidth)) + "px";
@@ -222,9 +233,9 @@ function drawChart() {
     svg.appendChild(hit);
   });
   roundsData.forEach((r, i) => {
-    if (i > 0 && roundsData[i - 1].deadline === r.deadline) return;
+    if (i > 0 && roundsData[i - 1].deadline === r.deadline && roundsData[i - 1].kind === r.kind) return;
     const label = svgNode("text", { x: left + i * slot + 2, y: y(r.deadline) - 5, class: "deadline-label" });
-    label.textContent = `срок ${r.deadline} мс`;
+    label.textContent = r.kind === "заполнение" ? `срок ${r.deadline} мс` : `окно L ${r.deadline} мс`;
     svg.appendChild(label);
   });
   if (roundsData.length) {
@@ -236,6 +247,12 @@ function drawChart() {
     svg.appendChild(last);
   }
   chart.appendChild(svg);
+}
+let chartQueued = false;
+function queueChart() {
+  if (chartQueued) return;
+  chartQueued = true;
+  requestAnimationFrame(() => { chartQueued = false; drawChart(); });
 }
 window.addEventListener("resize", drawChart);
 const phaseMarks = { start: 0, fill: 0, session: 0, end: 0 };
@@ -259,9 +276,23 @@ function drawPhases() {
 }
 const phaseStats = {};
 let lastTraffic = { sent: 0, received: 0 };
+let trafficSamples = [];
+function megabytes(bytes) { return (bytes / 1048576).toFixed(2).replace(".", ","); }
+function drawTraffic() {
+  const now = performance.now();
+  trafficSamples.push({ t: now, ...lastTraffic });
+  while (trafficSamples.length > 2 && trafficSamples[1].t <= now - 1000) trafficSamples.shift();
+  const first = trafficSamples[0];
+  const span = Math.max(now - first.t, 1);
+  const rate = (bytes) => Math.round(Math.max(bytes, 0) / span * 1000 / 1024).toLocaleString("ru-RU");
+  document.getElementById("t-sent").textContent = megabytes(lastTraffic.sent);
+  document.getElementById("t-recv").textContent = megabytes(lastTraffic.received);
+  document.getElementById("t-sent-rate").textContent = rate(lastTraffic.sent - first.sent);
+  document.getElementById("t-recv-rate").textContent = rate(lastTraffic.received - first.received);
+}
 function resetPhaseStats() {
   for (const kind of ["fill", "hold"]) {
-    phaseStats[kind] = { rounds: 0, computeSum: 0, computeMax: 0, netRounds: 0, netSum: 0, netMax: 0, totalMax: 0, worstShare: 0 };
+    phaseStats[kind] = { rounds: 0, computeSum: 0, computeMax: 0, netRounds: 0, netSum: 0, netMax: 0, totalMax: 0, worstShare: 0, window: null, overdue: 0, fee: 0 };
     document.querySelector(`#stat-${kind} .stat-body`).textContent = "ещё не начато";
   }
 }
@@ -276,7 +307,12 @@ function drawPhaseStats(kind) {
     `<tr><td>счёт раунда, мс</td><td class="num">${avg(st.computeSum, st.rounds)}</td><td class="num">${max(st.computeMax, st.rounds)}</td></tr>` +
     `<tr><td>задержка сети, мс</td><td class="num">${avg(st.netSum, st.netRounds)}</td><td class="num">${max(st.netMax, st.netRounds)}</td></tr>` +
     `<tr><td>счёт + сеть, мс</td><td class="num">${avg(st.computeSum + st.netSum, st.netRounds ? st.rounds : 0)}</td><td class="num">${max(st.totalMax, st.netRounds)}</td></tr>` +
-    `<tr><td>раундов / худший от срока</td><td class="num">${st.rounds}</td><td class="num">${share}</td></tr></table>`;
+    (kind === "fill"
+      ? `<tr><td>раундов / худший от срока</td><td class="num">${st.rounds}</td><td class="num">${share}</td></tr></table>`
+      : `<tr><td>мини-раундов / худший от окна</td><td class="num">${st.rounds}</td><td class="num">${share}</td></tr>` +
+        `<tr><td>окно L, мс</td><td class="num" colspan="2">${st.window ?? "—"}</td></tr>` +
+        `<tr><td>не засчитано (просрочка), с</td><td class="num" colspan="2">${(st.overdue / 1000).toFixed(2).replace(".", ",")}</td></tr>` +
+        `<tr><td>плата, %</td><td class="num" colspan="2">${(st.fee * 100).toFixed(1).replace(".", ",")}</td></tr></table>`);
 }
 function sendReport() {
   if (reportSent) return;
@@ -296,10 +332,10 @@ document.getElementById("start").onclick = () => {
   roundsData.length = 0;
   resetPhaseStats();
   lastTraffic = { sent: 0, received: 0 };
-  document.getElementById("t-sent").textContent = "0,00";
-  document.getElementById("t-recv").textContent = "0,00";
+  trafficSamples = [];
+  drawTraffic();
   Object.assign(phaseMarks, { start: performance.now(), fill: 0, session: 0, end: 0 });
-  const phaseTimer = setInterval(drawPhases, 200);
+  const phaseTimer = setInterval(() => { drawPhases(); drawTraffic(); }, 200);
   drawPhases();
   drawChart();
   const mb = selectedMb;
@@ -311,7 +347,7 @@ document.getElementById("start").onclick = () => {
   write(`массив ${mb} МБ${settings ? ", настройки: " + settings.slice(1).replaceAll("&", ", ") : ""}`);
   const worker = new Worker("worker.js?v=" + Date.now());
   const started = performance.now();
-  let fillMs = 0, sessionMs = 0, rounds = 0, peakMb = 0, worstRatio = 0;
+  let fillMs = 0, sessionMs = 0, rounds = 0, minis = 0, peakMb = 0, worstRatio = 0, macros = 0;
   let finished = false;
   const finish = () => {
     if (finished) return;
@@ -319,6 +355,8 @@ document.getElementById("start").onclick = () => {
     phaseMarks.end = performance.now();
     clearInterval(phaseTimer);
     drawPhases();
+    drawTraffic();
+    drawChart();
     worker.terminate();
     setTimeout(sendReport, 0);
     document.getElementById("start").disabled = false;
@@ -329,27 +367,48 @@ document.getElementById("start").onclick = () => {
     const m = e.data;
     if (m.traffic) {
       lastTraffic = m.traffic;
-      const mb = (bytes) => (bytes / 1048576).toFixed(2).replace(".", ",");
-      document.getElementById("t-sent").textContent = mb(m.traffic.sent);
-      document.getElementById("t-recv").textContent = mb(m.traffic.received);
+      drawTraffic();
     }
     if (m.type === "round") {
+      const fill = m.kind === "заполнение";
       if (!phaseMarks.fill) phaseMarks.fill = performance.now() - m.computeMs;
-      if (m.kind !== "заполнение" && !phaseMarks.session) phaseMarks.session = performance.now() - m.computeMs;
-      rounds += 1;
+      if (!fill && !phaseMarks.session) phaseMarks.session = performance.now() - m.computeMs;
+      if (fill) rounds += 1; else minis += 1;
       peakMb = Math.max(peakMb, m.memoryMb);
-      if (m.kind === "заполнение") fillMs += m.computeMs; else sessionMs += m.computeMs;
+      if (fill) fillMs += m.computeMs; else sessionMs += m.computeMs;
       worstRatio = Math.max(worstRatio, m.computeMs / m.deadline);
-      write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}) из ${m.deadline} мс, память ${m.memoryMb} МБ`);
+      if (fill) write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}) из ${m.deadline} мс, память ${m.memoryMb} МБ`);
       roundsData.push({ round: m.round, kind: m.kind, ms: m.computeMs, deadline: m.deadline });
       const statKind = phaseKey(m.kind);
       phaseStats[statKind].rounds += 1;
       phaseStats[statKind].computeSum += m.computeMs;
       phaseStats[statKind].computeMax = Math.max(phaseStats[statKind].computeMax, m.computeMs);
       drawPhaseStats(statKind);
-      drawChart();
-      const phase = m.kind === "заполнение" ? "Заполнение массива" : "Удержание памяти";
-      setStatus("running", "…", `${phase}: раунд ${m.round}`, `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
+      queueChart();
+      const elapsed = `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ`;
+      if (fill) setStatus("running", "…", `Заполнение массива: раунд ${m.round}`, `${elapsed}, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
+      else setStatus("running", "…", `Удержание памяти: мини-раунд ${m.round}`, `${elapsed}, последний мини-раунд ${Math.round(m.computeMs)} мс, окно ${m.deadline} мс`);
+    } else if (m.type === "hold") {
+      const st = phaseStats.hold;
+      st.window = m.window;
+      st.overdue = m.overdue;
+      st.fee = m.fee;
+      const bar = m.tags > 0 ? roundsData.findLast(r => r.kind !== "заполнение" && r.round === m.tags - 1) : null;
+      if (bar && bar.net === undefined) {
+        bar.net = Math.max(m.latency - bar.ms, 0);
+        st.netRounds += 1;
+        st.netSum += bar.net;
+        st.netMax = Math.max(st.netMax, bar.net);
+        st.totalMax = Math.max(st.totalMax, m.latency);
+        st.worstShare = Math.max(st.worstShare, m.latency / bar.deadline);
+        queueChart();
+      }
+      drawPhaseStats("hold");
+    } else if (m.type === "macro") {
+      macros += 1;
+      write(`макрораунд ${m.macro}: коммит ${m.commitMs.toFixed(0)} мс, окно ${phaseStats.hold.window ?? "—"} мс, просрочка ${phaseStats.hold.overdue} мс, плата ${(phaseStats.hold.fee * 100).toFixed(1)}%`);
+    } else if (m.type === "answer") {
+      if (m.macro !== undefined) write(`макрораунд ${m.macro}: ответ ${m.computeMs.toFixed(0)} мс, ${(m.bytes / 1024).toFixed(0)} КБ`);
     } else if (m.type === "network") {
       const st = phaseStats[phaseKey(m.kind)];
       st.netRounds += 1;
@@ -358,24 +417,25 @@ document.getElementById("start").onclick = () => {
       st.totalMax = Math.max(st.totalMax, m.computeMs + m.networkMs);
       st.worstShare = Math.max(st.worstShare, (m.computeMs + m.networkMs) / m.deadline);
       const bar = roundsData.findLast(r => r.round === m.round);
-      if (bar) { bar.net = m.networkMs; drawChart(); }
+      if (bar) { bar.net = m.networkMs; queueChart(); }
       write(`раунд ${m.round}: сеть ${m.networkMs.toFixed(0)} мс, счёт + сеть ${(m.computeMs + m.networkMs).toFixed(0)} из ${m.deadline} мс`);
       drawPhaseStats(phaseKey(m.kind));
     } else if (m.type === "done") {
       const total = ((performance.now() - started) / 1000).toFixed(1);
-      const late = /опозданий: (\d+)/.exec(m.text)?.[1] ?? "?";
-      if (m.accepted) setStatus("good", "✓", `ПРИНЯТО за ${total} с`, `${rounds} раундов, опозданий ${late}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% срока`);
+      const hold = phaseStats.hold;
+      const holdText = `окно ${hold.window ?? "—"} мс, не засчитано ${(hold.overdue / 1000).toFixed(1).replace(".", ",")} с, плата ${(hold.fee * 100).toFixed(1).replace(".", ",")}%`;
+      if (m.accepted) setStatus("good", "✓", `ПРИНЯТО за ${total} с`, `${rounds} раундов заполнения, ${minis} мини-раундов, ${holdText}, пик памяти ${peakMb} МБ`);
       else setStatus("bad", "✕", `ОТКЛОНЕНО за ${total} с`, m.text);
       write(`ИТОГ: ${m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО"} | ${m.text}`);
       write(`трафик: отправлено ${(lastTraffic.sent / 1048576).toFixed(2)} МБ, получено ${(lastTraffic.received / 1048576).toFixed(2)} МБ`);
-      write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт сессии ${(sessionMs / 1000).toFixed(2)} с, раундов ${rounds}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% дедлайна`);
+      write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт удержания ${(sessionMs / 1000).toFixed(2)} с, раундов заполнения ${rounds}, мини-раундов ${minis}, макрораундов ${macros}, ${holdText}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% срока`);
       finish();
     } else if (m.type === "error" || m.type === "status") {
       write(`${m.type === "error" ? "ОШИБКА" : "статус"}: ${m.text}`);
       if (m.type === "error") {
         if (!finished) setStatus("bad", "✕", "Ошибка", m.text);
         finish();
-      } else if (!rounds) {
+      } else if (!rounds && !minis) {
         statusDetail.textContent = m.text;
       }
     } else if (m.type === "closed") {

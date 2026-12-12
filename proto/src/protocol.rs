@@ -108,7 +108,7 @@ pub fn write_window(plan: &RoundPlan, block_count: u64) -> BlockWindow {
     }
 }
 
-fn written_leaves(plan: &RoundPlan, block_count: u64) -> Vec<u64> {
+pub fn written_leaves(plan: &RoundPlan, block_count: u64) -> Vec<u64> {
     let leaf = LEAF_BLOCKS as u64;
     let start = plan.kind.window_start() % block_count;
     let stop = start + (plan.steps as u64).min(block_count);
@@ -226,6 +226,10 @@ impl Client {
 
     pub fn arena_root(&self) -> Hash {
         self.tree.root()
+    }
+
+    pub fn into_parts(self) -> (Arena, HashTree, State) {
+        (self.arena, self.tree, self.state)
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -458,6 +462,13 @@ impl ServerSession {
 
     pub fn seed(&self) -> Seed {
         self.seed
+    }
+
+    pub fn verified_state(&self) -> Option<(Hash, State)> {
+        if self.failed || self.pending.is_some() || self.round_checks.is_some() {
+            return None;
+        }
+        Some((self.arena_root?, self.final_state))
     }
 
     fn arena_leaves(&self) -> u64 {

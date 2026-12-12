@@ -49,28 +49,35 @@ pub extern "C" fn pow_last_commit_ms() -> f64 {
     DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_commit_ms)
 }
 
-fn deliver(outcome: Result<DriverOutcome, String>, driver: &mut Option<ClientDriver>) -> i32 {
-    let mut outbox = OUTBOX.lock().unwrap();
-    match outcome {
-        Ok(DriverOutcome::Idle) => {
-            outbox.clear();
-            0
-        }
-        Ok(DriverOutcome::Reply(bytes)) => {
-            *outbox = bytes;
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_last_answer_ms() -> f64 {
+    DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_answer_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_next_out() -> i32 {
+    let next = DRIVER.lock().unwrap().as_mut().and_then(ClientDriver::take_outgoing);
+    match next {
+        Some(bytes) => {
+            *OUTBOX.lock().unwrap() = bytes;
             1
         }
-        Ok(DriverOutcome::ReplyThenContinue(bytes)) => {
-            *outbox = bytes;
-            4
-        }
+        None => 0,
+    }
+}
+
+fn deliver(outcome: Result<DriverOutcome, String>, driver: &mut Option<ClientDriver>) -> i32 {
+    match outcome {
+        Ok(DriverOutcome::Idle) => 0,
+        Ok(DriverOutcome::Busy) => 1,
         Ok(DriverOutcome::Finished { accepted, detail }) => {
-            *outbox = detail.into_bytes();
+            *OUTBOX.lock().unwrap() = detail.into_bytes();
             *driver = None;
             if accepted { 2 } else { 3 }
         }
         Err(error) => {
-            *outbox = error.into_bytes();
+            *OUTBOX.lock().unwrap() = error.into_bytes();
+            *driver = None;
             -1
         }
     }
@@ -88,7 +95,7 @@ pub extern "C" fn pow_handle() -> i32 {
 pub extern "C" fn pow_continue() -> i32 {
     let mut guard = DRIVER.lock().unwrap();
     let outcome = match guard.as_mut() {
-        Some(driver) => driver.continue_round(),
+        Some(driver) => driver.continue_work(),
         None => Ok(DriverOutcome::Idle),
     };
     deliver(outcome, &mut guard)

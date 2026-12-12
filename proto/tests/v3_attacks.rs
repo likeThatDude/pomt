@@ -1,0 +1,744 @@
+mod hold_sim;
+
+use std::collections::VecDeque;
+
+use hold_sim::{DeviceModel, NetModel, Policy, challenge_source, simulate};
+use proto::Seed;
+use proto::driver::{ClientDriver, DriverOutcome};
+use proto::hold::HoldClient;
+use proto::hold_server::{HoldConfig, HoldServer};
+use proto::pipeline::{PipelineConfig, PipelineServer, ToClient};
+use proto::protocol::{Client, SweepPlan};
+use proto::wire::{ClientMessage, PROTOCOL_VERSION, ServerMessage, decode_client, decode_server, encode_server};
+
+const PERIOD: f64 = 10.0;
+
+fn config() -> PipelineConfig {
+    PipelineConfig {
+        block_count: 1 << 13,
+        sweep: SweepPlan {
+            chunk_steps: 2048,
+            first_refs: 8,
+            second_refs: 4,
+        },
+        checks: 3,
+        slack_ms: 1000.0,
+        sweep_step_ns: 3000.0,
+        answer_ms: 2000.0,
+        schedule: None,
+        fill_round_ms: None,
+        hold: HoldConfig {
+            reads: 8,
+            macro_steps: 1000,
+            mini_steps: 125,
+            random_checks: 3,
+            boundary_checks: 7,
+            period_ms: PERIOD,
+            max_in_flight: 64,
+            max_unverified_macros: 3,
+            window_min_ms: 60.0,
+            window_max_ms: 600.0,
+            median_factor: 1.5,
+            warmup_tags: 16,
+            fee_per_s: 1.0,
+            fee_base_ms: 60.0,
+            stretch_max: 11.0,
+            hard_ms: 3000.0,
+            answer_ms: 2000.0,
+            hold_ms: 1500.0,
+        },
+    }
+}
+
+struct H {
+    s: PipelineServer,
+    fill: Option<Client>,
+    c: Option<HoldClient>,
+    now: f64,
+    inbox: VecDeque<ToClient>,
+    released: Vec<u64>,
+}
+
+impl H {
+    fn new(cfg: PipelineConfig, tag: u64) -> H {
+        let s = PipelineServer::new(cfg, challenge_source(tag)).unwrap();
+        let fill = Client::new(&s.seed(), cfg.block_count);
+        H {
+            s,
+            fill: Some(fill),
+            c: None,
+            now: 0.0,
+            inbox: VecDeque::new(),
+            released: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, replies: Vec<ToClient>) {
+        for r in replies {
+            if let ToClient::Mini { index, .. } = r {
+                self.released.push(index);
+            }
+            self.inbox.push_back(r);
+        }
+    }
+
+    fn send(&mut self, m: ClientMessage) {
+        let r = self.s.handle(m, self.now);
+        self.push(r);
+    }
+
+    fn advance(&mut self, t: f64) {
+        self.now = self.now.max(t);
+        let r = self.s.tick(self.now);
+        self.push(r);
+    }
+
+    fn over(&self) -> bool {
+        self.s.outcome().is_some()
+    }
+
+    fn hold(&self) -> &HoldServer {
+        self.s.hold().expect("hold not started")
+    }
+
+    fn finish_fill(&mut self) {
+        self.send(ClientMessage::Ready { version: PROTOCOL_VERSION });
+        loop {
+            let message = self.inbox.pop_front().expect("fill stalled");
+            match message {
+                ToClient::Start(next) => {
+                    let c = self.fill.as_mut().unwrap();
+                    c.run_round(&next.plan, &next.challenge);
+                    let commitment = c.commit();
+                    self.send(ClientMessage::Commit { round: next.round, commitment });
+                }
+                ToClient::ChecksAndNext { round, checks, next } => {
+                    let answer = self.fill.as_mut().unwrap().answer(&checks);
+                    self.send(ClientMessage::Answer { round, answer });
+                    if let Some(next) = next {
+                        let c = self.fill.as_mut().unwrap();
+                        c.run_round(&next.plan, &next.challenge);
+                        let commitment = c.commit();
+                        self.send(ClientMessage::Commit { round: next.round, commitment });
+                    }
+                }
+                mini @ ToClient::Mini { .. } => {
+                    self.inbox.push_front(mini);
+                    let params = self.s.config().hold.params(self.s.config().block_count);
+                    self.c = Some(HoldClient::from_fill(self.fill.take().unwrap(), &self.s.seed(), params).unwrap());
+                    return;
+                }
+                ToClient::Done { detail, .. } => panic!("fill failed: {detail}"),
+                ToClient::MacroChecks { .. } => unreachable!(),
+            }
+        }
+    }
+
+    fn client(&mut self) -> &mut HoldClient {
+        self.c.as_mut().unwrap()
+    }
+
+    fn outcome(&self) -> Option<Result<String, String>> {
+        self.s.outcome().cloned()
+    }
+}
+
+fn commit_message(c: &mut HoldClient) -> ClientMessage {
+    let (index, commitment) = c.commit().unwrap();
+    ClientMessage::MacroCommit { index: index as u32, commitment }
+}
+
+fn honest_mini(h: &mut H, index: u64, challenge: &Seed) -> Vec<ClientMessage> {
+    let mut out = Vec::new();
+    answer_pending(h, &mut out);
+    let c = h.client();
+    if c.macro_complete() || c.next_mini() != index {
+        return out;
+    }
+    let (g, tag) = c.run_mini(challenge).unwrap();
+    out.push(ClientMessage::Tag { index: g, tag });
+    if c.macro_complete() && c.awaiting_answer().is_none() {
+        out.push(commit_message(c));
+    }
+    out
+}
+
+fn answer_pending(h: &mut H, out: &mut Vec<ClientMessage>) {
+    if h.client().macro_complete() {
+        if let Some(position) = h.inbox.iter().position(|m| matches!(m, ToClient::MacroChecks { .. })) {
+            let ToClient::MacroChecks { index, steps } = h.inbox.remove(position).unwrap() else { unreachable!() };
+            let answer = h.client().answer(index, &steps).unwrap();
+            out.push(ClientMessage::MacroAnswer { index: index as u32, answer });
+        }
+        let c = h.client();
+        if c.awaiting_answer().is_none() {
+            out.push(commit_message(c));
+        }
+    }
+}
+
+enum Act {
+    Honest,
+    Send(Vec<ClientMessage>),
+    Idle,
+}
+
+fn play(
+    h: &mut H,
+    compute_ms: f64,
+    mini_hook: &mut dyn FnMut(&mut H, u64, &Seed) -> Act,
+    answer_hook: &mut dyn FnMut(&mut H, u64, Vec<u32>) -> Act,
+) -> Option<Result<String, String>> {
+    let mut busy = h.now;
+    let mut guard = 0;
+    while !h.over() {
+        guard += 1;
+        assert!(guard < 1_000_000, "runaway");
+        if let Some(message) = h.inbox.pop_front() {
+            h.advance(busy);
+            if h.over() {
+                break;
+            }
+            match message {
+                ToClient::Mini { index, challenge, .. } => {
+                    let out = match mini_hook(h, index, &challenge) {
+                        Act::Honest => honest_mini(h, index, &challenge),
+                        Act::Send(v) => v,
+                        Act::Idle => Vec::new(),
+                    };
+                    h.now += compute_ms;
+                    busy = h.now;
+                    for m in out {
+                        h.send(m);
+                    }
+                }
+                ToClient::MacroChecks { index, steps } => {
+                    let out = match answer_hook(h, index, steps.clone()) {
+                        Act::Honest => {
+                            let answer = h.client().answer(index, &steps).unwrap();
+                            let mut v = vec![ClientMessage::MacroAnswer { index: index as u32, answer }];
+                            let c = h.client();
+                            if c.macro_complete() {
+                                v.push(commit_message(c));
+                            }
+                            v
+                        }
+                        Act::Send(v) => v,
+                        Act::Idle => Vec::new(),
+                    };
+                    for m in out {
+                        h.send(m);
+                    }
+                }
+                ToClient::Done { .. } => break,
+                ToClient::Start(_) | ToClient::ChecksAndNext { .. } => panic!("fill message during hold"),
+            }
+        } else {
+            match h.s.next_wakeup() {
+                Some(t) => h.advance(t.max(busy)),
+                None => break,
+            }
+        }
+    }
+    h.outcome()
+}
+
+fn honest_play(h: &mut H) -> Option<Result<String, String>> {
+    play(h, 3.0, &mut |_, _, _| Act::Honest, &mut |_, _, _| Act::Honest)
+}
+
+fn garbage(i: u64) -> [u8; 32] {
+    *blake3::hash(&i.to_le_bytes()).as_bytes()
+}
+
+fn rejected_with(outcome: &Option<Result<String, String>>, needle: &str) -> bool {
+    matches!(outcome, Some(Err(e)) if e.contains(needle))
+}
+
+#[test]
+fn honest_client_without_delay_is_accepted_without_fee() {
+    let mut h = H::new(config(), 1);
+    h.finish_fill();
+    let outcome = honest_play(&mut h);
+    assert!(matches!(outcome, Some(Ok(_))), "{outcome:?}");
+    assert_eq!(h.hold().fee(), 0.0);
+    assert!(h.now - h.hold().hold_start() >= 1500.0);
+}
+
+fn lte(one_way: f64) -> NetModel {
+    NetModel {
+        one_way_ms: one_way,
+        sigma: 0.4,
+        rho: 0.95,
+        stall_rate: 0.2,
+        stall_lo_ms: 100.0,
+        stall_hi_ms: 500.0,
+    }
+}
+
+fn slow_phone() -> DeviceModel {
+    DeviceModel {
+        step_us: 0.055,
+        fill_step_us: 1.0,
+        jitter: 0.1,
+        thermal: 0.1,
+        commit_ms: 3.0,
+        answer_ms: 5.0,
+        stall_p: 0.01,
+        stall_lo_ms: 20.0,
+        stall_hi_ms: 100.0,
+    }
+}
+
+#[test]
+fn honest_phone_on_noisy_lte_is_accepted_and_answers_while_computing_the_next_macro_round() {
+    let mut cfg = config();
+    cfg.hold.period_ms = 40.0;
+    cfg.hold.hold_ms = 6000.0;
+    cfg.hold.stretch_max = 3.0;
+    for seed in 0..4 {
+        let r = simulate(cfg, slow_phone(), lte(60.0), Policy::default(), 50 + seed);
+        assert!(r.accepted, "seed {seed}: {}", r.detail);
+        assert!(r.answered_with_next_in_progress > 0);
+        assert!(r.hold_s * 1000.0 - r.overdue_s * 1000.0 >= cfg.hold.hold_ms * (1.0 + r.fee) - 1.0);
+    }
+}
+
+#[test]
+fn forged_tag_is_rejected_when_its_boundary_is_checked() {
+    let mut h = H::new(config(), 2);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            if index != 3 {
+                return Act::Honest;
+            }
+            let mut out = honest_mini(h, index, challenge);
+            if let ClientMessage::Tag { tag, .. } = &mut out[0] {
+                *tag = garbage(index);
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(rejected_with(&outcome, "tag does not match"), "{outcome:?}");
+}
+
+#[test]
+fn mini_round_precomputed_with_a_guessed_challenge_is_rejected() {
+    let mut h = H::new(config(), 3);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, _| {
+            if index != 5 {
+                return Act::Honest;
+            }
+            Act::Send(honest_mini(h, index, &[0u8; 32]))
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}
+
+#[test]
+fn forged_tag_detection_follows_boundary_sampling() {
+    let mut cfg = config();
+    cfg.hold.boundary_checks = 2;
+    cfg.hold.hold_ms = 1.0;
+    cfg.hold.stretch_max = 1e9;
+    let runs = 120;
+    let mut detected = 0;
+    for run in 0..runs {
+        let mut h = H::new(cfg, 1000 + run);
+        h.finish_fill();
+        let outcome = play(
+            &mut h,
+            3.0,
+            &mut |h, index, challenge| {
+                let mut out = honest_mini(h, index, challenge);
+                if index == 2 {
+                    if let ClientMessage::Tag { tag, .. } = &mut out[0] {
+                        *tag = garbage(index);
+                    }
+                }
+                Act::Send(out)
+            },
+            &mut |_, _, _| Act::Honest,
+        );
+        if matches!(outcome, Some(Err(_))) {
+            detected += 1;
+        }
+    }
+    let rate = detected as f64 / runs as f64;
+    assert!((rate - 2.0 / 7.0).abs() < 0.12, "detection rate {rate}");
+}
+
+#[test]
+fn tag_out_of_order_is_rejected() {
+    let mut h = H::new(config(), 4);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            let mut out = honest_mini(h, index, challenge);
+            if index == 2 {
+                if let ClientMessage::Tag { index, .. } = &mut out[0] {
+                    *index = 3;
+                }
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(rejected_with(&outcome, "expected"), "{outcome:?}");
+}
+
+#[test]
+fn replayed_tag_is_rejected() {
+    let mut h = H::new(config(), 5);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            let mut out = honest_mini(h, index, challenge);
+            if index == 2 {
+                let ClientMessage::Tag { index, tag } = &out[0] else { unreachable!() };
+                out.push(ClientMessage::Tag { index: *index, tag: *tag });
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}
+
+#[test]
+fn tag_for_unreleased_mini_round_is_rejected_even_if_in_order() {
+    let mut h = H::new(config(), 6);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            let mut out = honest_mini(h, index, challenge);
+            if index == 4 {
+                out.push(ClientMessage::Tag { index: 5, tag: garbage(5) });
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(rejected_with(&outcome, "unreleased"), "{outcome:?}");
+}
+
+#[test]
+fn silent_client_fails_at_the_hard_latency_limit() {
+    let mut h = H::new(config(), 7);
+    h.finish_fill();
+    let outcome = play(&mut h, 3.0, &mut |_, index, _| if index < 10 { Act::Honest } else { Act::Idle }, &mut |_, _, _| Act::Honest);
+    assert!(rejected_with(&outcome, "no tag"), "{outcome:?}");
+    assert!(h.now - h.hold().nominal_release(10) <= 3000.0 + 1.0);
+}
+
+#[test]
+fn late_tag_without_ticks_is_rejected_on_arrival() {
+    let mut cfg = config();
+    cfg.hold.hard_ms = 200.0;
+    let mut h = H::new(cfg, 9);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            let out = honest_mini(h, index, challenge);
+            if index == 6 {
+                let t = h.hold().nominal_release(6) + 250.0;
+                h.now = t;
+                let mut replies = Vec::new();
+                for m in out {
+                    replies.extend(h.s.handle(m, t));
+                }
+                h.push(replies);
+                return Act::Idle;
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(rejected_with(&outcome, "after release"), "{outcome:?}");
+}
+
+#[test]
+fn commitment_before_all_tags_is_rejected() {
+    let mut h = H::new(config(), 10);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            let mut out = honest_mini(h, index, challenge);
+            if index == 7 {
+                out.swap(0, 1);
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(rejected_with(&outcome, "before all tags"), "{outcome:?}");
+}
+
+#[test]
+fn commitment_while_previous_answer_is_pending_is_rejected() {
+    let mut h = H::new(config(), 11);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            let mut out = honest_mini(h, index, challenge);
+            if index == 7 {
+                if let Some(ClientMessage::MacroCommit { index, commitment }) = out.get(1) {
+                    out.push(ClientMessage::MacroCommit { index: index + 1, commitment: *commitment });
+                }
+            }
+            Act::Send(out)
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}
+
+#[test]
+fn missing_answer_fails_at_the_answer_deadline() {
+    let mut h = H::new(config(), 12);
+    h.finish_fill();
+    let outcome = play(&mut h, 3.0, &mut |_, _, _| Act::Honest, &mut |_, _, _| Act::Idle);
+    assert!(rejected_with(&outcome, "answer deadline"), "{outcome:?}");
+}
+
+#[test]
+fn answer_for_another_macro_round_is_rejected() {
+    let mut h = H::new(config(), 13);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |_, _, _| Act::Honest,
+        &mut |h, index, steps| {
+            let answer = h.client().answer(index, &steps).unwrap();
+            Act::Send(vec![ClientMessage::MacroAnswer { index: index as u32 + 1, answer }])
+        },
+    );
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}
+
+#[test]
+fn tampered_opening_is_rejected() {
+    let mut h = H::new(config(), 14);
+    h.finish_fill();
+    let outcome = play(
+        &mut h,
+        3.0,
+        &mut |_, _, _| Act::Honest,
+        &mut |h, index, steps| {
+            let mut answer = h.client().answer(index, &steps).unwrap();
+            answer.steps[1].after.blocks[0][0] ^= 1;
+            Act::Send(vec![ClientMessage::MacroAnswer { index: index as u32, answer }])
+        },
+    );
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}
+
+#[test]
+fn no_more_than_four_macro_rounds_of_challenges_before_the_first_is_verified() {
+    let mut cfg = config();
+    cfg.hold.answer_ms = 1500.0;
+    let mut h = H::new(cfg, 15);
+    h.finish_fill();
+    let _ = play(&mut h, 3.0, &mut |_, _, _| Act::Honest, &mut |_, _, _| Act::Idle);
+    let per = cfg.hold.macro_steps as u64 / cfg.hold.mini_steps as u64;
+    let max = h.released.iter().copied().max().unwrap();
+    assert!(max < 4 * per, "released mini-round {max} while macro-round 0 unverified");
+}
+
+#[test]
+fn messages_after_failure_never_accept() {
+    let mut h = H::new(config(), 16);
+    h.finish_fill();
+    h.send(ClientMessage::Tag { index: 7, tag: garbage(7) });
+    assert!(h.over());
+    let r = h.s.handle(ClientMessage::Ready { version: PROTOCOL_VERSION }, h.now);
+    assert!(matches!(r.as_slice(), [ToClient::Done { accepted: false, .. }]));
+    assert!(!h.s.accepted());
+}
+
+fn fast_attacker() -> DeviceModel {
+    DeviceModel {
+        step_us: 0.02,
+        fill_step_us: 0.2,
+        jitter: 0.0,
+        thermal: 0.0,
+        commit_ms: 1.0,
+        answer_ms: 1.0,
+        stall_p: 0.0,
+        stall_lo_ms: 0.0,
+        stall_hi_ms: 0.0,
+    }
+}
+
+fn near_net() -> NetModel {
+    NetModel {
+        one_way_ms: 5.0,
+        sigma: 0.0,
+        rho: 0.0,
+        stall_rate: 0.0,
+        stall_lo_ms: 0.0,
+        stall_hi_ms: 0.0,
+    }
+}
+
+#[test]
+fn batching_attacker_pays_for_its_bound_and_its_overdue_time() {
+    let mut cfg = config();
+    cfg.hold.hold_ms = 3000.0;
+    cfg.hold.window_max_ms = 200.0;
+    let r = simulate(cfg, fast_attacker(), near_net(), Policy { batch_ms: Some(300.0) }, 77);
+    assert!(r.accepted, "{}", r.detail);
+    assert!(r.window_ms > cfg.hold.fee_base_ms && r.fee > 0.05, "window {} fee {}", r.window_ms, r.fee);
+    assert!(r.overdue_s > 0.1, "overdue {}", r.overdue_s);
+    let credited = r.hold_s * 1000.0 - r.overdue_s * 1000.0;
+    assert!(credited >= cfg.hold.hold_ms * (1.0 + r.fee) - 1.0);
+    assert!(r.hold_s * 1000.0 > cfg.hold.hold_ms * 1.3, "hold {}", r.hold_s);
+}
+
+#[test]
+fn stalled_releases_still_count_from_the_nominal_schedule() {
+    let mut cfg = config();
+    cfg.hold.max_in_flight = 4;
+    cfg.hold.hold_ms = 3000.0;
+    let r = simulate(cfg, fast_attacker(), near_net(), Policy { batch_ms: Some(400.0) }, 78);
+    assert!(r.overdue_s >= 0.15 * r.hold_s, "overdue {} of {}", r.overdue_s, r.hold_s);
+}
+
+#[test]
+fn long_idles_are_never_credited_and_the_session_fails() {
+    let mut cfg = config();
+    cfg.hold.hold_ms = 3000.0;
+    cfg.hold.stretch_max = 2.0;
+    let r = simulate(cfg, fast_attacker(), near_net(), Policy { batch_ms: Some(1500.0) }, 79);
+    assert!(!r.accepted && r.detail.contains("not credited"), "{}", r.detail);
+}
+
+#[test]
+fn acceptance_waits_for_the_answer_of_a_macro_round_after_the_hold_time() {
+    let mut h = H::new(config(), 17);
+    h.finish_fill();
+    let mut answers_after_hold = 0;
+    let outcome = play(&mut h, 3.0, &mut |_, _, _| Act::Honest, &mut |h, index, steps| {
+        if h.now - h.hold().hold_start() >= 1500.0 {
+            answers_after_hold += 1;
+            assert!(h.s.outcome().is_none(), "accepted before the answer");
+            if answers_after_hold == 1 {
+                let mut answer = h.client().answer(index, &steps).unwrap();
+                answer.steps[0].reads[0].blocks[0][0] ^= 1;
+                return Act::Send(vec![ClientMessage::MacroAnswer { index: index as u32, answer }]);
+            }
+        }
+        Act::Honest
+    });
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+    assert_eq!(answers_after_hold, 1);
+}
+
+fn wire_hello(server: &PipelineServer) -> Vec<u8> {
+    encode_server(&ServerMessage::Hello {
+        version: PROTOCOL_VERSION,
+        seed: server.seed(),
+        block_count: server.config().block_count,
+        hold: server.config().hold_shape(),
+    })
+}
+
+fn scramble_status(bytes: &[u8], salt: u8) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    if out[0] == 6 {
+        for (i, b) in out[41..].iter_mut().enumerate() {
+            *b ^= salt.wrapping_mul(i as u8 + 1) | 1;
+        }
+    }
+    out
+}
+
+fn drain(driver: &mut ClientDriver) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| driver.take_outgoing()).collect()
+}
+
+#[test]
+fn mini_status_fields_are_informational_and_change_nothing_the_client_sends() {
+    let mut server = PipelineServer::new(config(), challenge_source(18)).unwrap();
+    let mut honest = ClientDriver::default();
+    let mut misled = ClientDriver::default();
+    let mut inbox: VecDeque<Vec<u8>> = VecDeque::from([wire_hello(&server)]);
+    let mut now = 0.0;
+    let mut statuses = 0;
+    let mut finished = None;
+    while server.outcome().is_none() || !inbox.is_empty() {
+        let Some(bytes) = inbox.pop_front() else {
+            now = server.next_wakeup().unwrap().max(now);
+            let replies = server.tick(now);
+            assert!(!replies.is_empty() || server.outcome().is_some(), "wake-up at {now} changed nothing");
+            inbox.extend(replies.iter().map(|m| encode_server(&m.to_wire(now))));
+            continue;
+        };
+        let outcome = honest.handle_server_bytes(&bytes).unwrap();
+        let other = misled.handle_server_bytes(&scramble_status(&bytes, statuses as u8 + 7)).unwrap();
+        assert_eq!(outcome, other);
+        if let Ok(ServerMessage::Mini { status, .. }) = decode_server(&bytes) {
+            statuses += 1;
+            let hold = server.hold().unwrap();
+            assert_eq!(status.window_ms as f64, hold.window_ms().round());
+            assert_eq!(status.tags_received as u64, hold.tags_received());
+        }
+        if let DriverOutcome::Finished { accepted, .. } = outcome {
+            finished = Some(accepted);
+            break;
+        }
+        let mut state = outcome;
+        loop {
+            let sent = drain(&mut honest);
+            assert_eq!(sent, drain(&mut misled));
+            for reply in sent {
+                now += 1.0;
+                for out in server.handle(decode_client(&reply).unwrap(), now) {
+                    inbox.push_back(encode_server(&out.to_wire(now)));
+                }
+            }
+            if state != DriverOutcome::Busy || server.outcome().is_some() {
+                break;
+            }
+            state = honest.continue_work().unwrap();
+            assert_eq!(state, misled.continue_work().unwrap());
+            now += 3.0;
+        }
+    }
+    assert_eq!(finished, Some(true), "{:?}", server.outcome());
+    assert!(statuses > 100);
+}
+
+#[test]
+fn late_tag_is_rejected_by_the_hold_server_itself_without_a_tick() {
+    let settings = config();
+    let mut fresh = challenge_source(19);
+    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 32], [2u8; 32], [3u8; 64], 0.0);
+    let released = hold.release_due(0.0, &mut fresh);
+    assert!(matches!(released.as_slice(), [ToClient::Mini { index: 0, .. }]));
+    let reply = hold.on_tag(0, garbage(0), settings.hold.hard_ms + 1.0, &mut fresh);
+    assert!(matches!(reply.as_slice(), [ToClient::Done { accepted: false, .. }]));
+    assert_eq!(hold.outcome(), Some(&Err("mini-round 0: tag 3001 ms after release".to_string())));
+}
