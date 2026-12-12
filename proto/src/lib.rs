@@ -13,9 +13,13 @@ pub enum Mix {
     ChaseOnly,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct CacheLineBlock(Block);
+
 #[derive(Clone)]
 pub struct Arena {
-    blocks: Vec<Block>,
+    blocks: Vec<CacheLineBlock>,
     count: u64,
 }
 
@@ -29,7 +33,7 @@ impl Arena {
     }
 
     pub fn block(&self, index: u64) -> &Block {
-        &self.blocks[index as usize]
+        &self.blocks[index as usize].0
     }
 
     pub fn bytes(&self) -> usize {
@@ -41,11 +45,11 @@ impl Arena {
     }
 
     pub fn blocks(&self) -> &[Block] {
-        &self.blocks
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const Block, self.blocks.len()) }
     }
 
     pub fn set_block(&mut self, index: u64, value: Block) {
-        self.blocks[index as usize] = value;
+        self.blocks[index as usize].0 = value;
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -90,7 +94,7 @@ fn hash_to_block(key: &Seed, parts: &[&[u8]]) -> Block {
 impl Arena {
     pub fn zeroed(block_count: u64) -> Arena {
         Arena {
-            blocks: vec![[0u8; BLOCK_BYTES]; block_count as usize],
+            blocks: vec![CacheLineBlock([0u8; BLOCK_BYTES]); block_count as usize],
             count: block_count,
         }
     }
@@ -112,13 +116,13 @@ pub fn fill_first_block(seed: &Seed) -> Block {
 
 pub fn fill_arena(seed: &Seed, log_blocks: u32) -> Arena {
     let count = 1usize << log_blocks;
-    let mut blocks: Vec<Block> = Vec::with_capacity(count);
-    blocks.push(fill_first_block(seed));
-    blocks.push(fill_block(seed, 1, &blocks[0], &blocks[0]));
+    let mut blocks: Vec<CacheLineBlock> = Vec::with_capacity(count);
+    blocks.push(CacheLineBlock(fill_first_block(seed)));
+    blocks.push(CacheLineBlock(fill_block(seed, 1, &blocks[0].0, &blocks[0].0)));
     for i in 2..count {
-        let reference = fill_reference(i as u64, &blocks[i - 2]) as usize;
-        let block = fill_block(seed, i as u64, &blocks[i - 1], &blocks[reference]);
-        blocks.push(block);
+        let reference = fill_reference(i as u64, &blocks[i - 2].0) as usize;
+        let block = fill_block(seed, i as u64, &blocks[i - 1].0, &blocks[reference].0);
+        blocks.push(CacheLineBlock(block));
     }
     Arena {
         blocks,
@@ -128,7 +132,11 @@ pub fn fill_arena(seed: &Seed, log_blocks: u32) -> Arena {
 
 #[inline(always)]
 fn reduce_to_range(value: u64, range: u64) -> u64 {
-    ((value as u128 * range as u128) >> 64) as u64
+    if range <= 1 << 32 {
+        ((value >> 32) * range + (((value & 0xFFFF_FFFF) * range) >> 32)) >> 32
+    } else {
+        ((value as u128 * range as u128) >> 64) as u64
+    }
 }
 
 #[inline(always)]
@@ -300,20 +308,20 @@ fn absorb_read(acc: &mut [u64; 8], block: &Block, read_index: u32) {
     }
 }
 
-pub fn step_core(
+pub fn step_core<'a>(
     state: &mut State,
     block_count: u64,
     reads: u32,
     key: u64,
     w: u64,
-    mut read_value: impl FnMut(u64) -> Option<Block>,
+    mut read_value: impl FnMut(u64) -> Option<&'a Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     apply_round_key(state, key);
     let mut acc = load_state(state);
     for k in 0..reads {
         let block = read_value(next_read_address(&acc, block_count))?;
-        absorb_read(&mut acc, &block, k);
+        absorb_read(&mut acc, block, k);
     }
     permute_state(&mut acc);
     store_state(state, &acc);
@@ -324,6 +332,10 @@ pub fn step_core(
 
 pub const MAX_SWEEP_REFS: u32 = 8;
 pub const MAX_SESSION_READS: u32 = 16;
+
+fn sweep_read_count(refs: u32) -> u32 {
+    refs.min(MAX_SWEEP_REFS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
@@ -349,30 +361,39 @@ impl StepKind {
                 if start + step as u64 == 0 {
                     0
                 } else {
-                    refs
+                    sweep_read_count(refs)
                 }
             }
         }
     }
 }
 
-pub fn sweep_step_core(
+pub fn sweep_step_core<'a>(
     state: &mut State,
     index: u64,
     refs: u32,
     key: u64,
-    mut read_value: impl FnMut(u64) -> Option<Block>,
+    mut read_value: impl FnMut(u64) -> Option<&'a Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     apply_round_key(state, key);
     if index > 0 && refs > 0 {
         let words = load_state(state);
+        let count = sweep_read_count(refs) as usize;
+        let mut blocks: [&Block; MAX_SWEEP_REFS as usize] = [&[0u8; BLOCK_BYTES]; MAX_SWEEP_REFS as usize];
+        for k in 0..count {
+            blocks[k] = read_value(reduce_to_range(words[k], index))?;
+        }
+        let mut touched = 0u64;
+        for block in blocks.iter().take(count) {
+            touched ^= read_word(*block, 0);
+        }
+        std::hint::black_box(touched);
         let mut sum = [0u64; 8];
-        for k in 0..refs.min(MAX_SWEEP_REFS) as usize {
-            let block = read_value(reduce_to_range(words[k], index))?;
+        for (k, block) in blocks.iter().take(count).enumerate() {
             let turn = (7 * k as u32 + 1) % 64;
             for (w, acc) in sum.iter_mut().enumerate() {
-                *acc = acc.wrapping_add(read_word(&block, w).rotate_left(turn));
+                *acc = acc.wrapping_add(read_word(*block, w).rotate_left(turn));
             }
         }
         let mut s = words;
@@ -387,13 +408,13 @@ pub fn sweep_step_core(
     Some((index, old, new))
 }
 
-pub fn plan_step_core(
+pub fn plan_step_core<'a>(
     kind: &StepKind,
     step: u32,
     state: &mut State,
     block_count: u64,
     key: u64,
-    read_value: impl FnMut(u64) -> Option<Block>,
+    read_value: impl FnMut(u64) -> Option<&'a Block>,
     old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     match *kind {
@@ -421,12 +442,12 @@ pub fn run_steps_with_write(
     for _ in 0..steps {
         for _ in 0..reads {
             let addr = address_from(&state, 0, block_count);
-            let block = arena.blocks[addr as usize];
+            let block = arena.blocks[addr as usize].0;
             mix_read(&mut state, &block, mix);
         }
         let w = address_from(&state, 1, block_count) as usize;
-        let old = arena.blocks[w];
-        arena.blocks[w] = write_block(&mut state, &old, mix, write_mix);
+        let old = arena.blocks[w].0;
+        arena.blocks[w].0 = write_block(&mut state, &old, mix, write_mix);
     }
     state
 }
@@ -436,21 +457,25 @@ pub fn run_steps_interleaved(arenas: &mut [Arena], states: &mut [State], steps: 
         for _ in 0..reads {
             for (arena, state) in arenas.iter().zip(states.iter_mut()) {
                 let addr = address_from(state, 0, arena.count);
-                let block = arena.blocks[addr as usize];
+                let block = arena.blocks[addr as usize].0;
                 mix_light(state, &block);
             }
         }
         for (arena, state) in arenas.iter_mut().zip(states.iter_mut()) {
             let w = address_from(state, 1, arena.count) as usize;
-            let old = arena.blocks[w];
-            arena.blocks[w] = write_light(state, &old);
+            let old = arena.blocks[w].0;
+            arena.blocks[w].0 = write_light(state, &old);
         }
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod blake3x4;
 pub mod driver;
 pub mod merkle;
 pub mod parallel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pipeline;
 pub mod protocol;
 pub mod wire;
 
@@ -519,7 +544,7 @@ mod tests {
             8,
             round_key(&[seed_byte; 32]),
             seed_byte as u64,
-            |a| Some(arena.blocks()[a as usize]),
+            |a| Some(&arena.blocks()[a as usize]),
             |w| Some(arena.blocks()[w as usize]),
         )
         .unwrap();
@@ -550,6 +575,27 @@ mod tests {
             *word = z ^ (z >> 31);
         }
         acc
+    }
+
+    #[test]
+    fn reduce_to_range_matches_wide_multiplication() -> () {
+        let mut counter = 5u64;
+        let edge_values = [0u64, 1, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, u64::MAX - 1, u64::MAX];
+        let mut ranges = vec![1u64, 2, 3, 3000, (1 << 20) + 7, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, u64::MAX];
+        for _ in 0..8 {
+            ranges.extend(pseudo_random_acc(&mut counter).iter().map(|r| (r >> 32) + 1));
+        }
+        for &range in &ranges {
+            let wide = |value: u64| ((value as u128 * range as u128) >> 64) as u64;
+            for &value in &edge_values {
+                assert_eq!(reduce_to_range(value, range), wide(value), "value {value} range {range}");
+            }
+            for _ in 0..5_000 {
+                for value in pseudo_random_acc(&mut counter) {
+                    assert_eq!(reduce_to_range(value, range), wide(value), "value {value} range {range}");
+                }
+            }
+        }
     }
 
     #[test]

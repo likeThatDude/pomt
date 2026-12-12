@@ -1,0 +1,11 @@
+PoMT (Proof of Memory-Time)
+Copyright (c) 2026 likeThatDude
+https://github.com/likeThatDude/pomt
+
+PoMT is an interactive proof of work in which the client must hold a large
+array in RAM for a server-chosen time, so that the cost of one attempt is
+memory x time. Original design and implementation by likeThatDude.
+
+If you use, redistribute or build upon this work (including reimplementations
+of the PoMT construction), please keep this notice and credit the original
+author by linking to the repository above. Citation details: CITATION.cff.

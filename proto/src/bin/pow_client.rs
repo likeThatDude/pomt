@@ -20,11 +20,17 @@ async fn main() {
             _ => continue,
         };
         let t0 = Instant::now();
-        let outcome = driver.handle_server_bytes(&bytes).expect("protocol error");
+        let mut outcome = driver.handle_server_bytes(&bytes).expect("protocol error");
         compute_ms += t0.elapsed().as_millis();
+        if let DriverOutcome::ReplyThenContinue(reply) = outcome {
+            socket.send(Message::Binary(reply.into())).await.expect("send failed");
+            let t0 = Instant::now();
+            outcome = driver.continue_round().expect("protocol error");
+            compute_ms += t0.elapsed().as_millis();
+        }
         peak_memory = peak_memory.max(driver.memory_bytes());
         match outcome {
-            DriverOutcome::Idle => {}
+            DriverOutcome::Idle | DriverOutcome::ReplyThenContinue(_) => {}
             DriverOutcome::Reply(reply) => socket.send(Message::Binary(reply.into())).await.expect("send failed"),
             DriverOutcome::Finished { accepted, detail } => {
                 println!(

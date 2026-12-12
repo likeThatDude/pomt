@@ -1,4 +1,5 @@
-proto/target/
-bench/memlat
 .DS_Store
+.idea/
+docs/
 proto/reports/
+proto/target/

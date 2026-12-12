@@ -5,60 +5,123 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PoW: сквозной тест</title>
 <style>
-  body { font-family: -apple-system, system-ui, sans-serif; margin: 16px; max-width: 760px; }
-  button { font-size: 18px; padding: 10px 18px; }
-  #summary { font-size: 18px; margin: 12px 0; font-weight: 600; }
-  pre { font-size: 12px; background: #f4f4f4; padding: 8px; white-space: pre-wrap; }
-  .viz-root {
-    --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666; --grid: #e6e6e6;
-    --series-1: #257de0; --series-2: #f47230;
-    background: var(--surface-1); color: var(--text-primary); position: relative; margin: 8px 0;
+  :root {
+    --surface-0: #f5f6f8; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --series-1: #257de0; --series-2: #f47230;
+    --good: #0aac23; --good-text: #006c10; --critical: #dc3c3d; --accent: #257de0;
   }
-  .viz-title { font-size: 14px; font-weight: 600; margin: 4px 0; }
-  .viz-legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; margin-bottom: 4px; }
-  .viz-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-  .viz-legend .dash { width: 14px; height: 0; border-top: 2px dashed var(--text-secondary); border-radius: 0; vertical-align: 3px; }
-  .phases { display: flex; gap: 16px; flex-wrap: wrap; margin: 6px 0; }
-  .phase .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; background: var(--surface-0); color: var(--text-primary); }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 4px 0; }
+  header a { font-size: 14px; color: var(--accent); text-decoration: none; }
+  .card { background: var(--surface-1); border-radius: 14px; padding: 16px; margin: 12px 0; box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 12px; }
+  .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .sizes { display: flex; gap: 6px; flex-wrap: wrap; }
+  .sizes button { font-size: 15px; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--grid); background: var(--surface-1); color: var(--text-primary); }
+  .sizes button[aria-pressed="true"] { border-color: var(--accent); background: #eaf2fd; font-weight: 600; }
+  #start { font-size: 17px; font-weight: 600; padding: 10px 22px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; margin-left: auto; }
+  #start:disabled { opacity: .5; }
+  .extra { font-size: 13px; color: var(--text-secondary); }
+  #status { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; }
+  #status .icon { width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 16px; background: var(--axis); }
+  #status.running .icon { background: var(--accent); }
+  #status.good .icon { background: var(--good); }
+  #status.bad .icon { background: var(--critical); }
+  #status-detail { font-size: 13px; color: var(--text-secondary); margin-top: 4px; min-height: 1em; }
+  .title { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+  .phases { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .phase .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .phase .value small { font-size: 13px; font-weight: 400; color: var(--text-secondary); }
   .phase .name { font-size: 12px; color: var(--text-secondary); }
-  .timeline { display: flex; height: 14px; gap: 2px; margin: 4px 0 12px; }
-  .timeline div { border-radius: 3px; min-width: 2px; }
-  #chart svg { display: block; width: 100%; height: 200px; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .timeline { display: flex; height: 12px; gap: 2px; margin-top: 10px; background: var(--surface-0); border-radius: 4px; }
+  .timeline div { border-radius: 4px; min-width: 0; }
+  .legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 4px; }
+  .legend .dash { display: inline-block; width: 14px; height: 0; border-top: 2px dashed var(--text-secondary); vertical-align: 3px; margin-right: 4px; }
+  .chart-wrap { position: relative; }
+  #chart svg { display: block; width: 100%; height: 210px; }
   #chart text { font-size: 11px; fill: var(--text-secondary); }
+  #chart .deadline-label { font-size: 11px; font-weight: 600; fill: var(--text-primary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; }
+  #chart .empty { font-size: 13px; fill: var(--text-secondary); }
   #tip { position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
-    border: 1px solid var(--grid); border-radius: 6px; padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; }
+    border: 1px solid var(--grid); border-radius: 8px; padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; box-shadow: 0 2px 6px rgba(0,0,0,.1); }
+  .explain { font-size: 12px; color: var(--text-secondary); margin-top: 8px; line-height: 1.45; }
+  details summary { cursor: pointer; font-size: 14px; color: var(--text-secondary); }
+  pre { font-size: 12px; background: var(--surface-0); border-radius: 8px; padding: 8px; white-space: pre-wrap; margin: 8px 0 0; }
+  @media (max-width: 480px) { .phases { grid-template-columns: repeat(2, 1fr); } #start { margin-left: 0; width: 100%; } }
 </style>
 </head>
 <body>
-<h3>PoW: сквозной тест</h3>
-<p>Не уходите с этой страницы и не блокируйте экран до конца теста.</p>
-<label>Массив: <select id="size"><option value="64">64 МБ</option><option value="128">128 МБ</option><option value="256" selected>256 МБ</option><option value="512">512 МБ</option></select></label>
-<label><input type="checkbox" id="nosimd"> без SIMD</label>
-<button id="start">Запустить</button>
-<div id="summary"></div>
-<div class="viz-root" id="viz" hidden>
-  <div class="viz-title">Сколько длится, секунды</div>
-  <div class="phases">
-    <div class="phase"><div class="value" id="t-prep">0,0</div><div class="name">подключение и подготовка</div></div>
-    <div class="phase"><div class="value" id="t-fill">0,0</div><div class="name"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--series-1)"></i> заполнение</div></div>
-    <div class="phase"><div class="value" id="t-session">0,0</div><div class="name"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--series-2)"></i> сессия</div></div>
-    <div class="phase"><div class="value" id="t-total">0,0</div><div class="name">всего</div></div>
+<main>
+<header><h1>Проверка памяти</h1><a href="fill.html">Замер заполнения →</a></header>
+
+<section class="card">
+  <p class="hint">Не уходите со страницы и не блокируйте экран, пока идёт проверка.</p>
+  <div class="controls">
+    <div class="sizes" id="sizes" role="group" aria-label="Размер массива">
+      <button data-mb="64" aria-pressed="false">64 МБ</button>
+      <button data-mb="128" aria-pressed="false">128 МБ</button>
+      <button data-mb="256" aria-pressed="true">256 МБ</button>
+      <button data-mb="512" aria-pressed="false">512 МБ</button>
+    </div>
+    <button id="start">Запустить</button>
   </div>
-  <div class="timeline"><div id="bar-prep" style="background:var(--grid)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
-  <div class="viz-title">Время счёта каждого раунда и его срок, мс</div>
-  <div class="viz-legend"><span><i style="background:var(--series-1)"></i>заполнение</span><span><i style="background:var(--series-2)"></i>сессия</span><span><i class="dash"></i>срок раунда</span></div>
-  <div id="chart"></div>
-  <div id="tip"></div>
-</div>
-<pre id="log"></pre>
+  <label class="extra"><input type="checkbox" id="nosimd"> без SIMD (для сравнения)</label>
+</section>
+
+<section class="card">
+  <div id="status"><span class="icon">•</span><span id="status-text">Готово к запуску</span></div>
+  <div id="status-detail"></div>
+</section>
+
+<section class="card">
+  <p class="title">Сколько длится</p>
+  <div class="phases">
+    <div class="phase"><div class="value"><span id="t-prep">0,0</span> <small>с</small></div><div class="name">подготовка</div></div>
+    <div class="phase"><div class="value"><span id="t-fill">0,0</span> <small>с</small></div><div class="name"><span class="swatch" style="background:var(--series-1)"></span>заполнение</div></div>
+    <div class="phase"><div class="value"><span id="t-session">0,0</span> <small>с</small></div><div class="name"><span class="swatch" style="background:var(--series-2)"></span>удержание</div></div>
+    <div class="phase"><div class="value"><span id="t-total">0,0</span> <small>с</small></div><div class="name">всего</div></div>
+  </div>
+  <div class="timeline"><div id="bar-prep" style="background:var(--axis)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
+</section>
+
+<section class="card">
+  <p class="title">Время каждого раунда и его срок, мс</p>
+  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание</span><span><span class="dash"></span>срок раунда: не успел, и проверка отклонена</span></div>
+  <div class="chart-wrap" id="viz"><div id="chart"></div><div id="tip"></div></div>
+  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. <b>Удержание</b>: сервер раз за разом присылает новое число, и ответить можно, только если весь массив лежит в памяти. Столбик показывает, сколько устройство считало раунд, пунктир показывает срок. Чем больше промежуток между ними, тем больше запас.</p>
+</section>
+
+<section class="card">
+  <details><summary>Подробный журнал</summary><pre id="log"></pre></details>
+</section>
+</main>
 <script>
 const log = document.getElementById("log");
-const summary = document.getElementById("summary");
+const summary = document.getElementById("status-text");
+const statusBox = document.getElementById("status");
+const statusDetail = document.getElementById("status-detail");
 const lines = [];
 function write(line) { lines.push(line); log.textContent = lines.join("\n"); }
 let reportSent = false;
+let selectedMb = "256";
 const roundsData = [];
 const SVG = "http://www.w3.org/2000/svg";
+for (const button of document.querySelectorAll("#sizes button")) {
+  button.onclick = () => {
+    selectedMb = button.dataset.mb;
+    for (const other of document.querySelectorAll("#sizes button")) other.setAttribute("aria-pressed", String(other === button));
+  };
+}
+function setStatus(kind, icon, text, detail) {
+  statusBox.className = kind;
+  statusBox.querySelector(".icon").textContent = icon;
+  summary.textContent = text;
+  statusDetail.textContent = detail ?? "";
+}
 function svgNode(name, attrs) {
   const node = document.createElementNS(SVG, name);
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
@@ -72,56 +135,69 @@ function niceCeiling(value) {
 function drawChart() {
   const chart = document.getElementById("chart");
   chart.textContent = "";
-  if (roundsData.length === 0) return;
-  const width = chart.clientWidth || 600, height = 200;
-  const left = 40, right = 6, top = 6, bottom = 20;
-  const maxMs = niceCeiling(Math.max(...roundsData.map(r => Math.max(r.ms, r.deadline))) * 1.05);
+  const width = chart.clientWidth || 600, height = 210;
+  const left = 40, right = 6, top = 8, bottom = 20;
+  const maxMs = roundsData.length ? niceCeiling(Math.max(...roundsData.map(r => Math.max(r.ms, r.deadline))) * 1.05) : 2000;
   const plotW = width - left - right, plotH = height - top - bottom;
   const y = v => top + plotH - (v / maxMs) * plotH;
-  const slot = plotW / Math.max(roundsData.length, 20);
+  const slot = plotW / Math.max(roundsData.length, 40);
   const svg = svgNode("svg", { viewBox: `0 0 ${width} ${height}` });
   for (let i = 0; i <= 4; i++) {
     const v = (maxMs / 4) * i;
-    svg.appendChild(svgNode("line", { x1: left, x2: width - right, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }));
+    svg.appendChild(svgNode("line", { x1: left, x2: width - right, y1: y(v), y2: y(v), stroke: i === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": 1 }));
     const label = svgNode("text", { x: left - 4, y: y(v) + 4, "text-anchor": "end" });
     label.textContent = Math.round(v);
     svg.appendChild(label);
+  }
+  if (roundsData.length === 0) {
+    const empty = svgNode("text", { x: left + plotW / 2, y: top + plotH / 2, "text-anchor": "middle", class: "empty" });
+    empty.textContent = "Раунды появятся здесь после запуска";
+    svg.appendChild(empty);
   }
   roundsData.forEach((r, i) => {
     const x = left + i * slot;
     const barW = Math.max(slot - 2, 1);
     const h = Math.max(y(0) - y(r.ms), 1);
-    const bar = svgNode("rect", { x, y: y(r.ms), width: barW, height: h, rx: Math.min(2, barW / 2),
-      fill: r.kind === "заполнение" ? "var(--series-1)" : "var(--series-2)" });
-    svg.appendChild(bar);
+    svg.appendChild(svgNode("rect", { x, y: y(r.ms), width: barW, height: h, rx: Math.min(3, barW / 2),
+      fill: r.kind === "заполнение" ? "var(--series-1)" : "var(--series-2)" }));
     svg.appendChild(svgNode("line", { x1: x - 1, x2: x + slot - 1, y1: y(r.deadline), y2: y(r.deadline),
       stroke: "var(--text-secondary)", "stroke-width": 2, "stroke-dasharray": "4 3" }));
     const hit = svgNode("rect", { x: x - 1, y: top, width: slot, height: plotH, fill: "transparent" });
     const show = (e) => {
       const tip = document.getElementById("tip");
-      tip.textContent = `раунд ${r.round}, ${r.kind}: ${Math.round(r.ms)} мс из ${r.deadline} (${Math.round(r.ms / r.deadline * 100)}%)`;
+      const kind = r.kind === "заполнение" ? "заполнение" : "удержание";
+      tip.textContent = `раунд ${r.round}, ${kind}: ${Math.round(r.ms)} мс из ${r.deadline} (${Math.round(r.ms / r.deadline * 100)}%)`;
       tip.style.display = "block";
       const box = document.getElementById("viz").getBoundingClientRect();
-      tip.style.left = Math.min(e.clientX - box.left + 8, box.width - tip.offsetWidth) + "px";
-      tip.style.top = (e.clientY - box.top - 30) + "px";
+      tip.style.left = Math.max(0, Math.min(e.clientX - box.left + 8, box.width - tip.offsetWidth)) + "px";
+      tip.style.top = Math.max(0, e.clientY - box.top - 34) + "px";
     };
     hit.addEventListener("pointermove", show);
     hit.addEventListener("pointerdown", show);
     hit.addEventListener("pointerleave", () => { document.getElementById("tip").style.display = "none"; });
     svg.appendChild(hit);
   });
-  const first = svgNode("text", { x: left, y: height - 4 });
-  first.textContent = "раунд " + roundsData[0].round;
-  svg.appendChild(first);
-  const last = svgNode("text", { x: left + (roundsData.length - 1) * slot + slot, y: height - 4, "text-anchor": "end" });
-  last.textContent = String(roundsData[roundsData.length - 1].round);
-  svg.appendChild(last);
+  roundsData.forEach((r, i) => {
+    if (i > 0 && roundsData[i - 1].deadline === r.deadline) return;
+    const label = svgNode("text", { x: left + i * slot + 2, y: y(r.deadline) - 5, class: "deadline-label" });
+    label.textContent = `срок ${r.deadline} мс`;
+    svg.appendChild(label);
+  });
+  if (roundsData.length) {
+    const first = svgNode("text", { x: left, y: height - 4 });
+    first.textContent = "раунд " + roundsData[0].round;
+    svg.appendChild(first);
+    const last = svgNode("text", { x: left + roundsData.length * slot, y: height - 4, "text-anchor": "end" });
+    last.textContent = String(roundsData[roundsData.length - 1].round);
+    svg.appendChild(last);
+  }
   chart.appendChild(svg);
 }
 window.addEventListener("resize", drawChart);
 const phaseMarks = { start: 0, fill: 0, session: 0, end: 0 };
-function seconds(ms) { return (ms / 1000).toFixed(1).replace(".", ","); }
+function seconds(ms) { return (Math.max(ms, 0) / 1000).toFixed(1).replace(".", ","); }
 function drawPhases() {
+  if (!phaseMarks.start) return;
   const now = phaseMarks.end || performance.now();
   const fillAt = phaseMarks.fill || now;
   const sessionAt = phaseMarks.session || now;
@@ -145,21 +221,24 @@ function sendReport() {
     .then(r => write(r.ok ? "отчёт отправлен на сервер" : `отчёт не отправлен: ${r.status}`))
     .catch(() => write("отчёт не отправлен: нет связи"));
 }
+drawChart();
 document.getElementById("start").onclick = () => {
   document.getElementById("start").disabled = true;
+  for (const button of document.querySelectorAll("#sizes button")) button.disabled = true;
   lines.length = 0;
   reportSent = false;
   roundsData.length = 0;
   Object.assign(phaseMarks, { start: performance.now(), fill: 0, session: 0, end: 0 });
   const phaseTimer = setInterval(drawPhases, 200);
-  document.getElementById("viz").hidden = false;
+  drawPhases();
   drawChart();
+  const mb = selectedMb;
+  setStatus("running", "…", `Подготовка массива ${mb} МБ`, "подключаемся к серверу");
   write(navigator.userAgent);
   write(`ядер: ${navigator.hardwareConcurrency ?? "?"}, память устройства: ${navigator.deviceMemory ?? "?"} ГБ`);
-  const mb = document.getElementById("size").value;
   const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?mb=" + mb;
   write(`массив ${mb} МБ`);
-  const worker = new Worker("worker.js");
+  const worker = new Worker("worker.js?v=" + Date.now());
   const started = performance.now();
   let fillMs = 0, sessionMs = 0, rounds = 0, peakMb = 0, worstRatio = 0;
   let finished = false;
@@ -172,6 +251,7 @@ document.getElementById("start").onclick = () => {
     worker.terminate();
     setTimeout(sendReport, 0);
     document.getElementById("start").disabled = false;
+    for (const button of document.querySelectorAll("#sizes button")) button.disabled = false;
   };
   worker.onmessage = (e) => {
     const m = e.data;
@@ -185,17 +265,38 @@ document.getElementById("start").onclick = () => {
       write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}) из ${m.deadline} мс, память ${m.memoryMb} МБ`);
       roundsData.push({ round: m.round, kind: m.kind, ms: m.computeMs, deadline: m.deadline });
       drawChart();
-      summary.textContent = `идёт: раунд ${m.round}, ${((performance.now() - started) / 1000).toFixed(0)} с`;
+      const phase = m.kind === "заполнение" ? "Заполнение массива" : "Удержание памяти";
+      setStatus("running", "…", `${phase}: раунд ${m.round}`, `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
     } else if (m.type === "done") {
       const total = ((performance.now() - started) / 1000).toFixed(1);
-      summary.textContent = (m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО") + ` за ${total} с`;
+      if (m.accepted) setStatus("good", "✓", `ПРИНЯТО за ${total} с`, `${rounds} раундов, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% срока`);
+      else setStatus("bad", "✕", `ОТКЛОНЕНО за ${total} с`, m.text);
       write(`ИТОГ: ${m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО"} | ${m.text}`);
       write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт сессии ${(sessionMs / 1000).toFixed(2)} с, раундов ${rounds}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% дедлайна`);
       finish();
     } else if (m.type === "error" || m.type === "status") {
       write(`${m.type === "error" ? "ОШИБКА" : "статус"}: ${m.text}`);
-      if (m.type === "error") finish();
+      if (m.type === "error") {
+        if (!finished) setStatus("bad", "✕", "Ошибка", m.text);
+        finish();
+      } else if (!rounds) {
+        statusDetail.textContent = m.text;
+      }
+    } else if (m.type === "closed") {
+      write(`соединение закрыто: код ${m.code}${m.reason ? ", " + m.reason : ""}`);
+      if (!finished) setStatus("bad", "✕", "Соединение закрыто сервером без итога", `код ${m.code}`);
+      finish();
     }
+  };
+  worker.onerror = (e) => {
+    write(`ОШИБКА: сбой worker: ${e.message}`);
+    if (!finished) setStatus("bad", "✕", "Ошибка", "сбой worker: " + e.message);
+    finish();
+  };
+  worker.onmessageerror = () => {
+    write("ОШИБКА: сообщение worker не прочитано");
+    if (!finished) setStatus("bad", "✕", "Ошибка", "сообщение worker не прочитано");
+    finish();
   };
   const module = document.getElementById("nosimd").checked ? "proto_nosimd.wasm" : "proto.wasm";
   worker.postMessage({ url, module });

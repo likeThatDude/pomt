@@ -60,6 +60,7 @@ struct Attacker {
     publish_writes: bool,
     tamper_block: Option<u64>,
     garbage_window: bool,
+    substitute_reads: bool,
     end_arena: Option<Arena>,
     final_state: State,
     start_state: State,
@@ -76,6 +77,7 @@ impl Attacker {
             publish_writes: false,
             tamper_block: None,
             garbage_window: false,
+            substitute_reads: false,
             end_arena: None,
             final_state: initial_state(seed),
             start_state: initial_state(seed),
@@ -96,12 +98,21 @@ impl Attacker {
         self.honest_reads && written_before(addr, step, &self.plan, BLOCKS)
     }
 
-    fn value_at(&self, addr: u64, step: u32) -> Block {
+    fn value_at(&self, addr: u64, step: u32) -> &Block {
         if self.written_now(addr, step) {
-            self.end_arena.as_ref().unwrap().blocks()[addr as usize]
+            &self.end_arena.as_ref().unwrap().blocks()[addr as usize]
         } else {
-            self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize]
         }
+    }
+
+    fn read_addr(&self, addr: u64) -> u64 {
+        if self.substitute_reads { addr % LEAF_BLOCKS as u64 } else { addr }
+    }
+
+    fn read_value(&self, addr: u64, step: u32) -> &Block {
+        let source = if self.written_now(addr, step) { self.end_arena.as_ref().unwrap() } else { &self.arena };
+        &source.blocks()[self.read_addr(addr) as usize]
     }
 
     fn compute_round(&mut self, plan: &RoundPlan, challenge: &Seed) -> Commitment {
@@ -119,7 +130,10 @@ impl Attacker {
                 &mut state,
                 BLOCKS,
                 self.key,
-                |a| Some(source.blocks()[a as usize]),
+                |a| {
+                    let read_source = if self.written_now(a, j) { &working } else { &self.arena };
+                    Some(&read_source.blocks()[self.read_addr(a) as usize])
+                },
                 |w| Some(source.blocks()[w as usize]),
             )
             .unwrap();
@@ -157,8 +171,8 @@ impl Attacker {
             &mut state,
             BLOCKS,
             self.key,
-            |a| Some(self.value_at(a, last)),
-            |w| Some(self.value_at(w, last)),
+            |a| Some(self.read_value(a, last)),
+            |w| Some(*self.value_at(w, last)),
         )
         .unwrap();
         self.end_arena.as_mut().unwrap().set_block(w, new);
@@ -200,9 +214,9 @@ impl Attacker {
                     self.key,
                     |a| {
                         addrs.push(a);
-                        Some(self.value_at(a, j))
+                        Some(self.read_value(a, j))
                     },
-                    |w| Some(self.value_at(w, j)),
+                    |w| Some(*self.value_at(w, j)),
                 );
                 let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, BLOCKS)) };
                 StepProof {
@@ -212,7 +226,7 @@ impl Attacker {
                         .iter()
                         .map(|&a| {
                             let side = if self.written_now(a, j) { TreeSide::New } else { TreeSide::Old };
-                            self.opening(side, a / LEAF_BLOCKS as u64)
+                            self.opening(side, self.read_addr(a) / LEAF_BLOCKS as u64)
                         })
                         .collect(),
                     old: self.opening(TreeSide::Old, w / LEAF_BLOCKS as u64),
@@ -263,6 +277,33 @@ fn honest_client_passes_fill_and_session_rounds() -> () {
         run_client_round(&mut client, &mut server, &challenge, &challenge)
     });
     assert_eq!(accepted, FILL_ROUNDS + 12);
+}
+
+#[test]
+fn honest_rounds_produce_the_reference_states_and_roots() -> () {
+    let mut client = Client::new(&[7u8; 32], BLOCKS);
+    let chunk = SWEEP.chunk_steps as u64;
+    let sweep_round = |start: u64, refs: u32| RoundPlan {
+        kind: StepKind::Sweep { refs, start },
+        steps: chunk.min(BLOCKS - start) as u32,
+    };
+    let mut plans: Vec<RoundPlan> = (0..BLOCKS.div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.first_refs)).collect();
+    plans.extend((0..BLOCKS.div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.second_refs)));
+    plans.extend((0..4u64).map(|r| RoundPlan {
+        kind: StepKind::Session {
+            reads: READS,
+            start: (r * STEPS as u64) % BLOCKS,
+        },
+        steps: STEPS,
+    }));
+    let mut transcript = blake3::Hasher::new();
+    for (round, plan) in plans.iter().enumerate() {
+        client.run_round(plan, &challenge_for(round as u32));
+        let commitment = client.commit();
+        transcript.update(&commitment.final_state);
+        transcript.update(&commitment.arena_root);
+    }
+    assert_eq!(transcript.finalize().to_hex().as_str(), "9560b79b28ae4a682c8b6e2043fd82a9638a73345bb59bdd0829410cdfea9b83");
 }
 
 #[test]
@@ -357,6 +398,18 @@ fn unchanged_arena_root_is_rejected() -> () {
     let mut attacker = Attacker::new(&server.seed());
     attacker.honest_reads = true;
     assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(0)).is_err());
+}
+
+#[test]
+fn commitment_with_wrong_final_state_is_rejected() -> () {
+    let (mut client, mut server) = start_session();
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    client.run_round(&plan, &challenge);
+    let mut commitment = client.commit();
+    commitment.final_state[0] ^= 1;
+    let checks = server.accept_commitment(commitment, 16);
+    assert_eq!(server.verify(&client.answer(&checks)), Err("last step does not match final state".to_string()));
 }
 
 #[test]
@@ -485,8 +538,11 @@ fn run_wire_round(client: &mut Client, server: &mut ServerSession, challenge: &S
     let plan = server.begin_round(challenge)?;
     client.run_round(&plan, challenge);
     let checks = server.accept_commitment(client.commit(), 16);
-    match decode_client(&encode_client(&ClientMessage::Answer(client.answer(&checks))))? {
-        ClientMessage::Answer(answer) => server.verify(&answer),
+    match decode_client(&encode_client(&ClientMessage::Answer {
+        round: 0,
+        answer: client.answer(&checks),
+    }))? {
+        ClientMessage::Answer { answer, .. } => server.verify(&answer),
         _ => Err("decoded a different message".to_string()),
     }
 }
@@ -578,6 +634,41 @@ fn garbage_in_write_window_with_honest_last_step_is_rejected() -> () {
     assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS)).is_err());
 }
 
+#[test]
+fn reads_opened_from_a_different_leaf_are_rejected() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    attacker.substitute_reads = true;
+    let accepted = count_accepted_rounds(FILL_ROUNDS, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round)));
+    assert_eq!(accepted, 0);
+}
+
+fn garbage_round_answered_with(steps: impl Fn(&Checks, u32) -> Vec<u32>) -> Result<(), String> {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..FILL_ROUNDS {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
+    }
+    attacker.garbage_window = true;
+    let challenge = challenge_for(FILL_ROUNDS);
+    let plan = server.begin_round(&challenge)?;
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
+    let answer = attacker.answer(&Checks {
+        steps: steps(&checks, plan.steps - 1),
+    });
+    server.verify(&answer)
+}
+
+#[test]
+fn answer_repeating_one_step_for_all_checks_is_rejected() -> () {
+    assert!(garbage_round_answered_with(|checks, last| vec![last; checks.steps.len()]).is_err());
+}
+
+#[test]
+fn answer_with_fewer_steps_than_checks_is_rejected() -> () {
+    assert!(garbage_round_answered_with(|_, _| Vec::new()).is_err());
+}
+
 fn fail_fill_round(client: &mut Client, server: &mut ServerSession, round: u32) -> Result<(), String> {
     let challenge = challenge_for(round);
     let plan = server.begin_round(&challenge).unwrap();
@@ -626,6 +717,39 @@ fn round_plan_cannot_be_replayed_without_begin_round() -> () {
     attacker.final_state = initial_state(&seed);
     let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
     assert!(server.verify(&attacker.answer(&checks)).is_err());
+}
+
+#[test]
+fn repeated_commitment_cannot_redraw_checks() -> () {
+    for answered in 0..2 {
+        let (mut client, mut server) = start_session();
+        let challenge = challenge_for(0);
+        let plan = server.begin_round(&challenge).unwrap();
+        client.run_round(&plan, &challenge);
+        let commitment = client.commit();
+        let first = server.accept_commitment(commitment, 16);
+        let second = server.accept_commitment(commitment, 16);
+        let answer = client.answer(if answered == 0 { &first } else { &second });
+        assert!(server.verify(&answer).is_err(), "set {answered}");
+        assert!(server.begin_round(&challenge_for(1)).is_err(), "set {answered}");
+    }
+}
+
+#[test]
+fn verify_without_commitment_consumes_the_round() -> () {
+    let (mut client, mut server) = start_session();
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    let mut twin = Client::new(&server.seed(), BLOCKS);
+    for c in [&mut client, &mut twin] {
+        c.run_round(&plan, &challenge);
+    }
+    let commitment = client.commit();
+    twin.commit();
+    let early = twin.answer(&Checks { steps: vec![0, 1] });
+    assert!(server.verify(&early).is_err());
+    let checks = server.accept_commitment(commitment, 16);
+    assert!(server.verify(&client.answer(&checks)).is_err());
 }
 
 #[test]

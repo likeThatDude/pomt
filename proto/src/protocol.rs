@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::merkle::{multiproof_reaches_root, window_roots};
 use crate::merkle::{
-    BlockWindow, HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, WindowProof, build_arena_tree_pruned, build_empty_arena_tree,
-    collect_multiproof, collect_window_proof, hash_leaf, leaf_blocks,
+    ArenaLeaves, BlockWindow, HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, WindowProof, build_arena_tree_pruned,
+    build_empty_arena_tree, collect_multiproof, collect_window_proof, hash_leaf, leaf_blocks,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
@@ -105,6 +105,17 @@ pub fn write_window(plan: &RoundPlan, block_count: u64) -> BlockWindow {
         start: plan.kind.window_start() % block_count,
         len: plan.steps as u64,
         block_count,
+    }
+}
+
+fn written_leaves(plan: &RoundPlan, block_count: u64) -> Vec<u64> {
+    let leaf = LEAF_BLOCKS as u64;
+    let start = plan.kind.window_start() % block_count;
+    let stop = start + (plan.steps as u64).min(block_count);
+    if stop <= block_count {
+        (start / leaf..stop.div_ceil(leaf)).collect()
+    } else {
+        (0..(stop - block_count).div_ceil(leaf)).chain(start / leaf..block_count.div_ceil(leaf)).collect()
     }
 }
 
@@ -244,7 +255,7 @@ impl Client {
                 &mut state,
                 block_count,
                 self.key,
-                |a| Some(arena.blocks()[a as usize]),
+                |a| Some(&arena.blocks()[a as usize]),
                 |w| Some(arena.blocks()[w as usize]),
             )
             .unwrap();
@@ -255,12 +266,8 @@ impl Client {
     }
 
     pub fn commit(&mut self) -> Commitment {
-        let block_count = self.block_count();
-        let dirty: Vec<u64> = (0..self.plan.steps)
-            .map(|j| self.plan.kind.write_position(j, block_count) / LEAF_BLOCKS as u64)
-            .collect();
-        let arena = &self.arena;
-        let overlay = self.tree.compute_overlay(dirty, |i| hash_leaf(i, leaf_blocks(arena, i)));
+        let dirty = written_leaves(&self.plan, self.block_count());
+        let overlay = self.tree.compute_overlay(dirty, ArenaLeaves(&self.arena));
         let commitment = Commitment {
             final_state: self.state,
             arena_root: self.tree.overlay_root(&overlay),
@@ -269,18 +276,18 @@ impl Client {
         commitment
     }
 
-    fn start_value(&self, addr: u64) -> Block {
+    fn start_value(&self, addr: u64) -> &Block {
         let offset = window_offset(addr, &self.plan, self.block_count());
         if offset < self.plan.steps as u64 {
-            self.old_blocks[offset as usize]
+            &self.old_blocks[offset as usize]
         } else {
-            self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize]
         }
     }
 
-    fn value_at(&self, addr: u64, step: u32) -> Block {
+    fn value_at(&self, addr: u64, step: u32) -> &Block {
         if written_before(addr, step, &self.plan, self.block_count()) {
-            self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize]
         } else {
             self.start_value(addr)
         }
@@ -290,7 +297,7 @@ impl Client {
         LeafOpening {
             side: TreeSide::Old,
             leaf,
-            blocks: (0..LEAF_BLOCKS as u64).map(|b| self.start_value(leaf * LEAF_BLOCKS as u64 + b)).collect(),
+            blocks: (0..LEAF_BLOCKS as u64).map(|b| *self.start_value(leaf * LEAF_BLOCKS as u64 + b)).collect(),
         }
     }
 
@@ -330,7 +337,7 @@ impl Client {
                 addrs.push(a);
                 Some(self.value_at(a, j))
             },
-            |w| Some(self.value_at(w, j)),
+            |w| Some(*self.value_at(w, j)),
         );
         StepProof {
             index: j,
@@ -480,6 +487,10 @@ impl ServerSession {
         }
     }
 
+    pub fn next_plan(&self) -> RoundPlan {
+        self.plan_for_round(self.rounds_started)
+    }
+
     pub fn begin_round(&mut self, challenge: &Seed) -> Result<RoundPlan, String> {
         if self.failed {
             return Err("session failed".to_string());
@@ -499,6 +510,10 @@ impl ServerSession {
         let Some(plan) = self.plan.filter(|_| !self.failed) else {
             return Checks { steps: Vec::new() };
         };
+        if self.pending.is_some() || self.round_checks.is_some() {
+            self.failed = true;
+            return Checks { steps: Vec::new() };
+        }
         self.pending = Some(commitment);
         let steps = plan.steps as u64;
         let checks = Checks {
@@ -511,11 +526,11 @@ impl ServerSession {
         checks
     }
 
-    fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<Block> {
+    fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<&Block> {
         if opening.side != side || opening.leaf != addr / LEAF_BLOCKS as u64 || opening.blocks.len() != LEAF_BLOCKS {
             return None;
         }
-        Some(opening.blocks[(addr % LEAF_BLOCKS as u64) as usize])
+        Some(&opening.blocks[(addr % LEAF_BLOCKS as u64) as usize])
     }
 
     fn verify_step(&self, plan: &RoundPlan, proof: &StepProof, commitment: &Commitment) -> Result<(), String> {
@@ -527,7 +542,7 @@ impl ServerSession {
             (Some(before), j) if j > 0 => {
                 let previous = plan.kind.write_position(j - 1, n);
                 let block = Self::open_block(before, TreeSide::New, previous).ok_or(format!("step {j}: bad previous block"))?;
-                state_after_write(&block)
+                state_after_write(block)
             }
             _ => return Err(format!("step {j}: bad previous state")),
         };
@@ -543,12 +558,12 @@ impl ServerSession {
             n,
             self.key,
             |a| reads.next().and_then(|o| Self::open_block(o, side_for(a), a)),
-            |addr| Self::open_block(&proof.old, TreeSide::Old, addr),
+            |addr| Self::open_block(&proof.old, TreeSide::Old, addr).copied(),
         );
         let Some((written, _, new)) = result else {
             return Err(format!("step {j}: bad read or old value"));
         };
-        if written != w || Self::open_block(&proof.after, TreeSide::New, w) != Some(new) {
+        if written != w || Self::open_block(&proof.after, TreeSide::New, w) != Some(&new) {
             return Err(format!("step {j}: written block not in new arena root"));
         }
         if j + 1 == plan.steps && state != commitment.final_state {
@@ -595,9 +610,10 @@ impl ServerSession {
     }
 
     fn verify_round(&mut self, answer: &Answer) -> Result<(), String> {
-        let commitment = self.pending.take().ok_or("no commitment")?;
-        let checks = self.round_checks.take().ok_or("no checks")?;
-        let plan = self.plan.take().ok_or("no round plan")?;
+        let (plan, pending, round_checks) = (self.plan.take(), self.pending.take(), self.round_checks.take());
+        let commitment = pending.ok_or("no commitment")?;
+        let checks = round_checks.ok_or("no checks")?;
+        let plan = plan.ok_or("no round plan")?;
         if answer.steps.len() != checks.steps.len() {
             return Err("answer does not match checks".to_string());
         }

@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::driver::{ClientDriver, DriverOutcome};
-use crate::{Mix, WriteMix, fill_arena, run_steps_with_write};
+use crate::{Mix, WriteMix, fill_arena, run_steps_with_write, sweep_step_core};
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
@@ -49,13 +49,9 @@ pub extern "C" fn pow_last_commit_ms() -> f64 {
     DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_commit_ms)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pow_handle() -> i32 {
-    let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
-    let mut guard = DRIVER.lock().unwrap();
-    let driver = guard.get_or_insert_with(|| ClientDriver::with_clock(browser_now_ms));
+fn deliver(outcome: Result<DriverOutcome, String>, driver: &mut Option<ClientDriver>) -> i32 {
     let mut outbox = OUTBOX.lock().unwrap();
-    match driver.handle_server_bytes(&inbox) {
+    match outcome {
         Ok(DriverOutcome::Idle) => {
             outbox.clear();
             0
@@ -64,9 +60,13 @@ pub extern "C" fn pow_handle() -> i32 {
             *outbox = bytes;
             1
         }
+        Ok(DriverOutcome::ReplyThenContinue(bytes)) => {
+            *outbox = bytes;
+            4
+        }
         Ok(DriverOutcome::Finished { accepted, detail }) => {
             *outbox = detail.into_bytes();
-            *guard = None;
+            *driver = None;
             if accepted { 2 } else { 3 }
         }
         Err(error) => {
@@ -74,6 +74,24 @@ pub extern "C" fn pow_handle() -> i32 {
             -1
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_handle() -> i32 {
+    let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
+    let mut guard = DRIVER.lock().unwrap();
+    let outcome = guard.get_or_insert_with(|| ClientDriver::with_clock(browser_now_ms)).handle_server_bytes(&inbox);
+    deliver(outcome, &mut guard)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_continue() -> i32 {
+    let mut guard = DRIVER.lock().unwrap();
+    let outcome = match guard.as_mut() {
+        Some(driver) => driver.continue_round(),
+        None => Ok(DriverOutcome::Idle),
+    };
+    deliver(outcome, &mut guard)
 }
 
 static BENCH_ARENA: Mutex<Option<crate::Arena>> = Mutex::new(None);
@@ -109,4 +127,20 @@ pub extern "C" fn pow_run(steps: u32, reads: u32, mode: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pow_free() {
     *BENCH_ARENA.lock().unwrap() = None;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_sweep_bench(steps: u32, refs: u32, read_span: u32) -> u32 {
+    let mut guard = BENCH_ARENA.lock().unwrap();
+    let arena = guard.as_mut().unwrap();
+    let mut state = BENCH_STATE.lock().unwrap();
+    let block_count = arena.block_count();
+    let first = block_count / 2;
+    let span = if read_span == 0 { block_count } else { read_span as u64 };
+    for step in 0..steps as u64 {
+        let index = first + step % (block_count - first);
+        let (written, _, new) = sweep_step_core(&mut state, index, refs, 0, |a| Some(arena.block(a % span)), |w| Some(*arena.block(w))).unwrap();
+        arena.set_block(written, new);
+    }
+    state[0] as u32
 }
