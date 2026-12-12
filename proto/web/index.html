@@ -35,6 +35,8 @@ function sendReport() {
 }
 document.getElementById("start").onclick = () => {
   document.getElementById("start").disabled = true;
+  lines.length = 0;
+  reportSent = false;
   write(navigator.userAgent);
   write(`ядер: ${navigator.hardwareConcurrency ?? "?"}, память устройства: ${navigator.deviceMemory ?? "?"} ГБ`);
   const mb = document.getElementById("size").value;
@@ -43,6 +45,14 @@ document.getElementById("start").onclick = () => {
   const worker = new Worker("worker.js");
   const started = performance.now();
   let fillMs = 0, sessionMs = 0, rounds = 0, peakMb = 0, worstRatio = 0;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    worker.terminate();
+    setTimeout(sendReport, 0);
+    document.getElementById("start").disabled = false;
+  };
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === "round") {
@@ -56,11 +66,11 @@ document.getElementById("start").onclick = () => {
       const total = ((performance.now() - started) / 1000).toFixed(1);
       summary.textContent = (m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО") + ` за ${total} с`;
       write(`ИТОГ: ${m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО"} | ${m.text}`);
-      setTimeout(sendReport, 0);
       write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт сессии ${(sessionMs / 1000).toFixed(2)} с, раундов ${rounds}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% дедлайна`);
+      finish();
     } else if (m.type === "error" || m.type === "status") {
       write(`${m.type === "error" ? "ОШИБКА" : "статус"}: ${m.text}`);
-      if (m.type === "error") setTimeout(sendReport, 0);
+      if (m.type === "error") finish();
     }
   };
   const module = document.getElementById("nosimd").checked ? "proto_nosimd.wasm" : "proto.wasm";
