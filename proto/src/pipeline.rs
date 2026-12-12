@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::protocol::{Checks, RoundPlan, ServerSession, SweepPlan};
 use crate::wire::{ClientMessage, PROTOCOL_VERSION, RoundChallenge, ServerMessage};
 use crate::{Seed, StepKind};
@@ -24,7 +26,48 @@ pub struct PipelineConfig {
     pub answer_ms: f64,
     pub session_ms: f64,
     pub schedule: Option<Schedule>,
+    pub fill_round_ms: Option<f64>,
+    pub hold_round_ms: Option<f64>,
+    pub allowed_misses: u32,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClientOverrides {
+    pub hold_seconds: Option<u64>,
+    pub fill_round_ms: Option<u64>,
+    pub hold_round_ms: Option<u64>,
+    pub allowed_misses: Option<u32>,
+}
+
+impl ClientOverrides {
+    pub fn from_query(params: &HashMap<String, String>) -> ClientOverrides {
+        let bounded = |name: &str, low: u64, high: u64| params.get(name).and_then(|v| v.trim().parse::<u64>().ok()).map(|v| v.clamp(low, high));
+        ClientOverrides {
+            hold_seconds: bounded("hold_s", 5, 300),
+            fill_round_ms: bounded("fill_ms", 50, 10_000),
+            hold_round_ms: bounded("hold_ms", 50, 10_000),
+            allowed_misses: bounded("misses", 0, 1000).map(|v| v as u32),
+        }
+    }
+
+    pub fn apply(&self, config: &mut PipelineConfig) {
+        if let Some(seconds) = self.hold_seconds {
+            config.session_ms = seconds as f64 * 1000.0;
+        }
+        if let Some(ms) = self.fill_round_ms {
+            config.fill_round_ms = Some(ms as f64);
+        }
+        if let Some(ms) = self.hold_round_ms {
+            config.hold_round_ms = Some(ms as f64);
+        }
+        if let Some(misses) = self.allowed_misses {
+            config.allowed_misses = misses;
+        }
+    }
+}
+
+const HARD_DEADLINE_FACTOR: f64 = 4.0;
+const HARD_DEADLINE_MIN_EXTRA_MS: f64 = 2000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NextRound {
@@ -32,6 +75,7 @@ pub struct NextRound {
     pub challenge: Seed,
     pub plan: RoundPlan,
     pub deadline_at: f64,
+    pub hard_deadline_at: f64,
 }
 
 impl NextRound {
@@ -73,7 +117,7 @@ impl ToClient {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     AwaitReady,
-    AwaitCommit { round: u32, deadline_at: f64 },
+    AwaitCommit { round: u32, deadline_at: f64, hard_deadline_at: f64 },
     AwaitAnswer { round: u32, deadline_at: f64, next: Option<NextRound> },
     Over,
 }
@@ -89,6 +133,7 @@ pub struct PipelineServer {
     current_plan: Option<RoundPlan>,
     rounds_verified: u32,
     session_rounds_verified: u32,
+    late_rounds: u32,
     challenges: Box<dyn FnMut() -> Seed + Send>,
     outcome: Option<Result<String, String>>,
 }
@@ -119,6 +164,7 @@ impl PipelineServer {
             current_plan: None,
             rounds_verified: 0,
             session_rounds_verified: 0,
+            late_rounds: 0,
             challenges,
             outcome: None,
         })
@@ -144,13 +190,18 @@ impl PipelineServer {
         self.session_rounds_verified
     }
 
+    pub fn late_rounds(&self) -> u32 {
+        self.late_rounds
+    }
+
     pub fn hold_started_at(&self) -> Option<f64> {
         self.hold_started_at
     }
 
     pub fn deadline_at(&self) -> Option<f64> {
         match self.phase {
-            Phase::AwaitCommit { deadline_at, .. } | Phase::AwaitAnswer { deadline_at, .. } => Some(deadline_at),
+            Phase::AwaitCommit { hard_deadline_at, .. } => Some(hard_deadline_at),
+            Phase::AwaitAnswer { deadline_at, .. } => Some(deadline_at),
             Phase::AwaitReady | Phase::Over => None,
         }
     }
@@ -172,11 +223,23 @@ impl PipelineServer {
             self.hold_started_at = Some(now);
         }
         let config = &self.config;
-        let mut deadline_at = now + config.slack_ms + compute_ms(&plan, config.session_step_ns, config.sweep_step_ns);
+        let fixed_ms = match plan.kind {
+            StepKind::Sweep { .. } => config.fill_round_ms,
+            StepKind::Session { .. } => config.hold_round_ms,
+        };
+        let mut deadline_at = now + fixed_ms.unwrap_or(config.slack_ms + compute_ms(&plan, config.session_step_ns, config.sweep_step_ns));
         if let Some(schedule) = config.schedule {
             self.planned_ms += schedule.pace_factor * compute_ms(&plan, schedule.session_step_ns, schedule.sweep_step_ns) + schedule.round_ms;
-            deadline_at = deadline_at.min(self.started_at + self.planned_ms + schedule.budget_ms);
+            if fixed_ms.is_none() {
+                deadline_at = deadline_at.min(self.started_at + self.planned_ms + schedule.budget_ms);
+            }
         }
+        let soft_ms = deadline_at - now;
+        let hard_deadline_at = if config.allowed_misses == 0 {
+            deadline_at
+        } else {
+            now + (soft_ms * HARD_DEADLINE_FACTOR).max(soft_ms + HARD_DEADLINE_MIN_EXTRA_MS)
+        };
         let round = self.rounds_issued;
         self.rounds_issued += 1;
         NextRound {
@@ -184,6 +247,7 @@ impl PipelineServer {
             challenge: (self.challenges)(),
             plan,
             deadline_at,
+            hard_deadline_at,
         }
     }
 
@@ -198,7 +262,7 @@ impl PipelineServer {
 
     pub fn tick(&mut self, now: f64) -> Vec<ToClient> {
         match self.phase {
-            Phase::AwaitCommit { round, deadline_at } if now > deadline_at => self.fail(format!("round {round}: commitment deadline missed")),
+            Phase::AwaitCommit { round, hard_deadline_at, .. } if now > hard_deadline_at => self.fail(format!("round {round}: commitment deadline missed")),
             Phase::AwaitAnswer { round, deadline_at, .. } if now > deadline_at => self.fail(format!("round {round}: answer deadline missed")),
             _ => Vec::new(),
         }
@@ -230,12 +294,22 @@ impl PipelineServer {
                 self.phase = Phase::AwaitCommit {
                     round: issued.round,
                     deadline_at: issued.deadline_at,
+                    hard_deadline_at: issued.hard_deadline_at,
                 };
                 vec![ToClient::Start(issued)]
             }
-            (Phase::AwaitCommit { round, .. }, ClientMessage::Commit { round: claimed, commitment }) => {
+            (Phase::AwaitCommit { round, deadline_at, .. }, ClientMessage::Commit { round: claimed, commitment }) => {
                 if claimed != round {
                     return self.fail(format!("commitment for round {claimed}, expected {round}"));
+                }
+                if now > deadline_at {
+                    self.late_rounds += 1;
+                    if self.late_rounds > self.config.allowed_misses {
+                        return self.fail(format!(
+                            "round {round}: commitment deadline missed (опозданий {} из разрешённых {})",
+                            self.late_rounds, self.config.allowed_misses
+                        ));
+                    }
                 }
                 let checks = self.session.accept_commitment(commitment, self.config.checks);
                 if checks.steps.is_empty() {
@@ -246,7 +320,7 @@ impl PipelineServer {
                 let answer_by = now + self.config.answer_ms;
                 self.phase = Phase::AwaitAnswer {
                     round,
-                    deadline_at: next.map_or(answer_by, |n| answer_by.min(n.deadline_at)),
+                    deadline_at: next.map_or(answer_by, |n| answer_by.min(n.hard_deadline_at)),
                     next,
                 };
                 vec![ToClient::ChecksAndNext { round, checks, next }]
@@ -274,6 +348,7 @@ impl PipelineServer {
                 self.phase = Phase::AwaitCommit {
                     round: issued.round,
                     deadline_at: issued.deadline_at,
+                    hard_deadline_at: issued.hard_deadline_at,
                 };
                 Vec::new()
             }

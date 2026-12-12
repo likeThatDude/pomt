@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use proto::Seed;
 use proto::StepKind;
 use proto::driver::{ClientDriver, DriverOutcome};
-use proto::pipeline::{NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
+use proto::pipeline::{ClientOverrides, NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
 use proto::protocol::{Checks, Client, SweepPlan};
 use proto::wire::{ClientMessage, PROTOCOL_VERSION, ServerMessage, decode_client, decode_server, encode_client, encode_server};
 
@@ -31,6 +31,9 @@ fn config(session_ms: f64, schedule: Option<Schedule>) -> PipelineConfig {
         answer_ms: ANSWER_MS,
         session_ms,
         schedule,
+        fill_round_ms: None,
+        hold_round_ms: None,
+        allowed_misses: 0,
     }
 }
 
@@ -611,4 +614,179 @@ fn honest_driver_over_the_wire_is_accepted_and_sees_deadlines_from_sending() {
     assert_eq!(finished, Some(true));
     assert!(server.accepted());
     assert_eq!(answers, server.rounds_verified());
+}
+
+fn pair_with(overrides: ClientOverrides, session_ms: f64, schedule: Option<Schedule>, tag: u8) -> (PipelineServer, PipelineClient) {
+    let mut settings = config(session_ms, schedule);
+    overrides.apply(&mut settings);
+    let server = PipelineServer::new(settings, challenges(tag)).unwrap();
+    let client = PipelineClient::new(&server.seed(), BLOCKS);
+    (server, client)
+}
+
+const HOLD_ROUND_MS: u64 = 100;
+const FIRST_HOLD_ROUND: u32 = FILL_ROUNDS;
+
+fn tolerant(misses: u32) -> ClientOverrides {
+    ClientOverrides {
+        hold_round_ms: Some(HOLD_ROUND_MS),
+        allowed_misses: Some(misses),
+        ..ClientOverrides::default()
+    }
+}
+
+fn run_with_slow_hold_commits(server: &mut PipelineServer, client: &mut PipelineClient, commit_ms: f64) {
+    run_honest(server, client, |m, _| match m {
+        ClientMessage::Commit { round, .. } if *round >= FIRST_HOLD_ROUND => commit_ms,
+        _ => 1.0,
+    });
+}
+
+fn failure(server: &PipelineServer) -> String {
+    server.outcome().unwrap().clone().unwrap_err()
+}
+
+fn first_hold_round(server: &mut PipelineServer, client: &mut PipelineClient) -> (NextRound, f64) {
+    let (message, now) = play_until_checks(server, client, FIRST_HOLD_ROUND - 1);
+    let next = split(message).2.unwrap();
+    assert!(matches!(next.plan.kind, StepKind::Session { .. }));
+    (next, now)
+}
+
+#[test]
+fn late_commits_within_allowed_misses_continue_and_are_counted() {
+    let (mut server, mut client) = pair_with(tolerant(1000), 1000.0, None, 30);
+    run_with_slow_hold_commits(&mut server, &mut client, HOLD_ROUND_MS as f64 + 50.0);
+    assert!(server.accepted(), "{:?}", server.outcome());
+    assert!(server.session_rounds_verified() >= 5);
+    assert_eq!(server.late_rounds(), server.session_rounds_verified());
+}
+
+#[test]
+fn more_late_commits_than_allowed_fail_the_session() {
+    let (mut server, mut client) = pair_with(tolerant(2), 1000.0, None, 31);
+    run_with_slow_hold_commits(&mut server, &mut client, HOLD_ROUND_MS as f64 + 50.0);
+    assert!(!server.accepted());
+    assert_eq!(server.late_rounds(), 3);
+    assert_eq!(server.session_rounds_verified(), 2);
+    assert_eq!(
+        failure(&server),
+        format!("round {}: commitment deadline missed (опозданий 3 из разрешённых 2)", FIRST_HOLD_ROUND + 2)
+    );
+}
+
+#[test]
+fn commit_after_the_hard_deadline_fails_whatever_misses_allow() {
+    for misses in [0, 1, 1000] {
+        let (mut server, mut client) = pair_with(tolerant(misses), 1000.0, None, 32);
+        let hard_ms = if misses == 0 { HOLD_ROUND_MS as f64 } else { HOLD_ROUND_MS as f64 + 2000.0 };
+        run_with_slow_hold_commits(&mut server, &mut client, hard_ms + 1.0);
+        assert!(!server.accepted());
+        assert_eq!(failure(&server), format!("round {FIRST_HOLD_ROUND}: commitment deadline missed"));
+    }
+}
+
+#[test]
+fn hard_deadline_is_four_soft_deadlines_but_at_least_two_seconds_more() {
+    for (hold_ms, hard_ms) in [(100, 2100.0), (1000, 4000.0)] {
+        let overrides = ClientOverrides {
+            hold_round_ms: Some(hold_ms),
+            allowed_misses: Some(1),
+            ..ClientOverrides::default()
+        };
+        let (mut server, mut client) = pair_with(overrides, 1000.0, None, 33);
+        let (next, now) = first_hold_round(&mut server, &mut client);
+        assert_eq!(next.deadline_at, now + hold_ms as f64);
+        assert_eq!(next.hard_deadline_at, now + hard_ms);
+    }
+}
+
+#[test]
+fn page_deadlines_replace_round_deadlines_and_the_cumulative_schedule() {
+    let overrides = ClientOverrides {
+        fill_round_ms: Some(5000),
+        hold_round_ms: Some(4000),
+        ..ClientOverrides::default()
+    };
+    let (mut server, mut client) = pair_with(overrides, 200.0, Some(SCHEDULE), 34);
+    let mut deadlines = Vec::new();
+    let mut now = 0.0;
+    let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
+    while let Some(message) = inbox.pop_front() {
+        if let ToClient::Start(n) | ToClient::ChecksAndNext { next: Some(n), .. } = &message {
+            let expected = if matches!(n.plan.kind, StepKind::Session { .. }) { 4000.0 } else { 5000.0 };
+            deadlines.push((n.deadline_at - now, expected));
+            assert_eq!(n.hard_deadline_at, n.deadline_at);
+        }
+        for reply in client.on_message(&message) {
+            now += 1.0;
+            inbox.extend(server.handle(reply, now));
+        }
+    }
+    assert!(server.accepted(), "{:?}", server.outcome());
+    assert!(deadlines.len() > FILL_ROUNDS as usize);
+    assert!(deadlines.iter().all(|(got, expected)| got == expected), "{deadlines:?}");
+}
+
+#[test]
+fn slow_answer_after_the_soft_deadline_survives_when_misses_are_allowed() {
+    let (mut server, mut client) = pair_with(tolerant(5), 1000.0, None, 35);
+    let (message, _) = play_until_checks(&mut server, &mut client, FIRST_HOLD_ROUND);
+    let (round, checks, next) = split(message);
+    let next = next.unwrap();
+    let answer = answer_bytes(&mut client, &checks);
+    assert!(server.handle(answer_from(&answer, round), next.deadline_at + 10.0).is_empty());
+    let reply = server.handle(commit_for(&mut client, &next), next.deadline_at + 20.0);
+    assert!(matches!(reply.as_slice(), [ToClient::ChecksAndNext { .. }]), "{:?}", server.outcome());
+    assert_eq!(server.late_rounds(), 1);
+}
+
+#[test]
+fn without_page_parameters_deadlines_and_failures_stay_as_before() {
+    let (mut server, mut client) = pair_with(ClientOverrides::default(), 1000.0, None, 36);
+    let (next, now) = first_hold_round(&mut server, &mut client);
+    assert_eq!(next.hard_deadline_at, next.deadline_at);
+    assert!(next.deadline_at > now + SLACK_MS && next.deadline_at < now + SLACK_MS + 10.0);
+    let (mut server, mut client) = pair_with(ClientOverrides::default(), 1000.0, None, 37);
+    run_with_slow_hold_commits(&mut server, &mut client, SLACK_MS + 10.0);
+    assert_eq!(failure(&server), format!("round {FIRST_HOLD_ROUND}: commitment deadline missed"));
+    assert_eq!(server.late_rounds(), 0);
+}
+
+fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+#[test]
+fn page_parameters_are_clamped_to_their_bounds_and_garbage_is_ignored() {
+    assert_eq!(ClientOverrides::from_query(&query(&[])), ClientOverrides::default());
+    let low = ClientOverrides::from_query(&query(&[("hold_s", "1"), ("fill_ms", "0"), ("hold_ms", "40"), ("misses", "0")]));
+    assert_eq!(
+        low,
+        ClientOverrides {
+            hold_seconds: Some(5),
+            fill_round_ms: Some(50),
+            hold_round_ms: Some(50),
+            allowed_misses: Some(0),
+        }
+    );
+    let high = ClientOverrides::from_query(&query(&[("hold_s", "99999"), ("fill_ms", "20000"), ("hold_ms", "10001"), ("misses", "5000")]));
+    assert_eq!(
+        high,
+        ClientOverrides {
+            hold_seconds: Some(300),
+            fill_round_ms: Some(10_000),
+            hold_round_ms: Some(10_000),
+            allowed_misses: Some(1000),
+        }
+    );
+    let garbage = ClientOverrides::from_query(&query(&[("hold_s", "-3"), ("fill_ms", ""), ("hold_ms", "1e3"), ("misses", "99999999999999999999999")]));
+    assert_eq!(garbage, ClientOverrides::default());
+    let inside = ClientOverrides::from_query(&query(&[("hold_s", "30"), ("fill_ms", "300"), ("hold_ms", "310"), ("misses", "3")]));
+    let mut settings = config(1.0, Some(SCHEDULE));
+    inside.apply(&mut settings);
+    assert_eq!(settings.session_ms, 30_000.0);
+    assert_eq!(settings.fill_round_ms, Some(300.0));
+    assert_eq!(settings.hold_round_ms, Some(310.0));
+    assert_eq!(settings.allowed_misses, 3);
 }

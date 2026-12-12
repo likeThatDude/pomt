@@ -25,6 +25,9 @@
   #start { font-size: 17px; font-weight: 600; padding: 10px 22px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; margin-left: auto; }
   #start:disabled { opacity: .5; }
   .extra { font-size: 13px; color: var(--text-secondary); }
+  .settings { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .settings label { display: flex; flex-direction: column; justify-content: space-between; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+  .settings input { font-size: 15px; padding: 7px 9px; border-radius: 10px; border: 1px solid var(--grid); background: var(--surface-1); color: var(--text-primary); width: 100%; }
   #status { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; }
   #status .icon { width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 16px; background: var(--axis); }
   #status.running .icon { background: var(--accent); }
@@ -51,7 +54,7 @@
   .explain { font-size: 12px; color: var(--text-secondary); margin-top: 8px; line-height: 1.45; }
   details summary { cursor: pointer; font-size: 14px; color: var(--text-secondary); }
   pre { font-size: 12px; background: var(--surface-0); border-radius: 8px; padding: 8px; white-space: pre-wrap; margin: 8px 0 0; }
-  @media (max-width: 480px) { .phases { grid-template-columns: repeat(2, 1fr); } #start { margin-left: 0; width: 100%; } }
+  @media (max-width: 480px) { .phases, .settings { grid-template-columns: repeat(2, 1fr); } #start { margin-left: 0; width: 100%; } }
 </style>
 </head>
 <body>
@@ -70,6 +73,17 @@
     <button id="start">Запустить</button>
   </div>
   <label class="extra"><input type="checkbox" id="nosimd"> без SIMD (для сравнения)</label>
+</section>
+
+<section class="card">
+  <p class="title">Настройки проверки</p>
+  <p class="hint">Действуют, только если сервер запущен в тестовом режиме. Пустое поле: значение сервера.</p>
+  <div class="settings">
+    <label>Удержание, с<input type="number" id="hold_s" data-param="hold_s" min="5" max="300" placeholder="сервер"></label>
+    <label>Срок раунда заполнения, мс<input type="number" id="fill_ms" data-param="fill_ms" min="50" max="10000" placeholder="сервер"></label>
+    <label>Срок раунда удержания, мс<input type="number" id="hold_ms" data-param="hold_ms" min="50" max="10000" placeholder="сервер"></label>
+    <label>Можно опозданий за проверку<input type="number" id="misses" data-param="misses" min="0" max="1000" placeholder="0"></label>
+  </div>
 </section>
 
 <section class="card">
@@ -115,6 +129,14 @@ for (const button of document.querySelectorAll("#sizes button")) {
     selectedMb = button.dataset.mb;
     for (const other of document.querySelectorAll("#sizes button")) other.setAttribute("aria-pressed", String(other === button));
   };
+}
+const settingInputs = document.querySelectorAll(".settings input");
+for (const input of settingInputs) {
+  input.value = localStorage.getItem("pow-setting-" + input.dataset.param) ?? "";
+  input.oninput = () => localStorage.setItem("pow-setting-" + input.dataset.param, input.value.trim());
+}
+function settingsQuery() {
+  return [...settingInputs].filter(input => input.value.trim() !== "").map(input => `&${input.dataset.param}=${encodeURIComponent(input.value.trim())}`).join("");
 }
 function setStatus(kind, icon, text, detail) {
   statusBox.className = kind;
@@ -225,6 +247,7 @@ drawChart();
 document.getElementById("start").onclick = () => {
   document.getElementById("start").disabled = true;
   for (const button of document.querySelectorAll("#sizes button")) button.disabled = true;
+  for (const input of settingInputs) input.disabled = true;
   lines.length = 0;
   reportSent = false;
   roundsData.length = 0;
@@ -236,8 +259,9 @@ document.getElementById("start").onclick = () => {
   setStatus("running", "…", `Подготовка массива ${mb} МБ`, "подключаемся к серверу");
   write(navigator.userAgent);
   write(`ядер: ${navigator.hardwareConcurrency ?? "?"}, память устройства: ${navigator.deviceMemory ?? "?"} ГБ`);
-  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?mb=" + mb;
-  write(`массив ${mb} МБ`);
+  const settings = settingsQuery();
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?mb=" + mb + settings;
+  write(`массив ${mb} МБ${settings ? ", настройки: " + settings.slice(1).replaceAll("&", ", ") : ""}`);
   const worker = new Worker("worker.js?v=" + Date.now());
   const started = performance.now();
   let fillMs = 0, sessionMs = 0, rounds = 0, peakMb = 0, worstRatio = 0;
@@ -252,6 +276,7 @@ document.getElementById("start").onclick = () => {
     setTimeout(sendReport, 0);
     document.getElementById("start").disabled = false;
     for (const button of document.querySelectorAll("#sizes button")) button.disabled = false;
+    for (const input of settingInputs) input.disabled = false;
   };
   worker.onmessage = (e) => {
     const m = e.data;
@@ -269,7 +294,8 @@ document.getElementById("start").onclick = () => {
       setStatus("running", "…", `${phase}: раунд ${m.round}`, `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
     } else if (m.type === "done") {
       const total = ((performance.now() - started) / 1000).toFixed(1);
-      if (m.accepted) setStatus("good", "✓", `ПРИНЯТО за ${total} с`, `${rounds} раундов, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% срока`);
+      const late = /опозданий: (\d+)/.exec(m.text)?.[1] ?? "?";
+      if (m.accepted) setStatus("good", "✓", `ПРИНЯТО за ${total} с`, `${rounds} раундов, опозданий ${late}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% срока`);
       else setStatus("bad", "✕", `ОТКЛОНЕНО за ${total} с`, m.text);
       write(`ИТОГ: ${m.accepted ? "ПРИНЯТО" : "ОТКЛОНЕНО"} | ${m.text}`);
       write(`счёт заполнения ${(fillMs / 1000).toFixed(2)} с, счёт сессии ${(sessionMs / 1000).toFixed(2)} с, раундов ${rounds}, пик памяти ${peakMb} МБ, худший раунд ${(worstRatio * 100).toFixed(0)}% дедлайна`);

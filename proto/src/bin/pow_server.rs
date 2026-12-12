@@ -15,7 +15,7 @@ use axum::serve::ListenerExt;
 use axum_server::accept::NoDelayAcceptor;
 use axum_server::tls_rustls::RustlsAcceptor;
 use proto::StepKind;
-use proto::pipeline::{NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
+use proto::pipeline::{ClientOverrides, NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
 use proto::protocol::{SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage, decode_client, encode_server};
 use tokio::sync::Semaphore;
@@ -112,8 +112,8 @@ fn random_challenge() -> [u8; 32] {
     out
 }
 
-fn pipeline_config(config: &Config, block_count: u64) -> PipelineConfig {
-    PipelineConfig {
+fn pipeline_config(config: &Config, block_count: u64, overrides: &ClientOverrides) -> PipelineConfig {
+    let mut pipeline = PipelineConfig {
         block_count,
         session_reads: config.session_reads,
         session_steps: config.session_steps,
@@ -134,7 +134,16 @@ fn pipeline_config(config: &Config, block_count: u64) -> PipelineConfig {
             round_ms: config.pace_round_ms as f64,
             budget_ms: config.pace_budget_ms as f64,
         }),
-    }
+        fill_round_ms: None,
+        hold_round_ms: None,
+        allowed_misses: 0,
+    };
+    overrides.apply(&mut pipeline);
+    pipeline
+}
+
+fn round_ms_text(ms: Option<f64>) -> String {
+    ms.map_or("default".to_string(), |ms| format!("{ms:.0} ms"))
 }
 
 async fn send(socket: &mut WebSocket, message: &ServerMessage) -> Result<(), String> {
@@ -177,6 +186,10 @@ struct RoundLog {
 }
 
 impl RoundLog {
+    fn late_mark(&self) -> &'static str {
+        if self.commit_ms > self.deadline_ms { " LATE" } else { "" }
+    }
+
     fn new(next: &NextRound, sent_at: f64) -> RoundLog {
         RoundLog {
             round: next.round,
@@ -190,10 +203,24 @@ impl RoundLog {
     }
 }
 
-async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64) -> Result<String, String> {
-    let config = &app.config;
-    let mut machine = PipelineServer::new(pipeline_config(config, block_count), Box::new(random_challenge))?;
+async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64, overrides: ClientOverrides) -> Result<String, String> {
+    let pipeline = pipeline_config(&app.config, block_count, &overrides);
+    let mut machine = PipelineServer::new(pipeline, Box::new(random_challenge))?;
     println!("[{id}] arena {} MB", block_count * 64 >> 20);
+    println!(
+        "[{id}] hold {:.0} s | fill round deadline {} | hold round deadline {} | allowed misses {}",
+        pipeline.session_ms / 1000.0,
+        round_ms_text(pipeline.fill_round_ms),
+        round_ms_text(pipeline.hold_round_ms),
+        pipeline.allowed_misses
+    );
+    let result = exchange(socket, app, id, block_count, &mut machine).await;
+    let late = machine.late_rounds();
+    result.map(|detail| format!("{detail}, опозданий: {late}")).map_err(|detail| format!("{detail}, опозданий: {late}"))
+}
+
+async fn exchange(socket: &mut WebSocket, app: &App, id: u64, block_count: u64, machine: &mut PipelineServer) -> Result<String, String> {
+    let config = &app.config;
     send(
         socket,
         &ServerMessage::Hello {
@@ -225,7 +252,7 @@ async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64
         if is_answer && machine.outcome().is_none_or(Result::is_ok) {
             if let Some(log) = current.take() {
                 println!(
-                    "[{id}] round {:3} {:<7} steps {:7} commit {:5.0} ms (deadline {:5.0} ms) answer {:4.0} ms {:4} KB verify {:4} us",
+                    "[{id}] round {:3} {:<7} steps {:7} commit {:5.0} ms (deadline {:5.0} ms) answer {:4.0} ms {:4} KB verify {:4} us{}",
                     log.round,
                     log.kind,
                     log.steps,
@@ -233,7 +260,8 @@ async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64
                     log.deadline_ms,
                     received_at - log.checks_sent_at,
                     message_bytes / 1024,
-                    handle_us
+                    handle_us,
+                    log.late_mark()
                 );
             }
             current = upcoming.take();
@@ -290,7 +318,7 @@ async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64
     }
 }
 
-async fn run_session(mut socket: WebSocket, app: Arc<App>, block_count: u64) {
+async fn run_session(mut socket: WebSocket, app: Arc<App>, block_count: u64, overrides: ClientOverrides) {
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     if app.active.fetch_add(1, Ordering::SeqCst) >= app.config.max_sessions {
         app.active.fetch_sub(1, Ordering::SeqCst);
@@ -305,7 +333,7 @@ async fn run_session(mut socket: WebSocket, app: Arc<App>, block_count: u64) {
         return;
     }
     println!("[{id}] session started");
-    let outcome = run_rounds(&mut socket, &app, id, block_count).await;
+    let outcome = run_rounds(&mut socket, &app, id, block_count, overrides).await;
     let (accepted, detail) = match outcome {
         Ok(detail) => (true, detail),
         Err(detail) => (false, detail),
@@ -321,7 +349,8 @@ async fn upgrade(ws: WebSocketUpgrade, Query(params): Query<HashMap<String, Stri
         Some(mb) if app.config.client_sizes_mb.contains(&mb) => mb * 1024 * 1024 / 64,
         _ => app.config.block_count,
     };
-    ws.max_message_size(MAX_MESSAGE_BYTES).on_upgrade(move |socket| run_session(socket, app, block_count))
+    let overrides = if app.config.test_mode { ClientOverrides::from_query(&params) } else { ClientOverrides::default() };
+    ws.max_message_size(MAX_MESSAGE_BYTES).on_upgrade(move |socket| run_session(socket, app, block_count, overrides))
 }
 
 #[allow(deprecated)]
