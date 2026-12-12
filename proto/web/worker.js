@@ -46,7 +46,9 @@ async function run(url, module) {
       post("error", { text: new TextDecoder().decode(out) });
     }
   };
+  let lastCommit = null;
   const reportRound = (challenge, ms) => {
+    lastCommit = { at: performance.now(), kind: challenge.kind, round: challenge.round, computeMs: ms, deadline: challenge.deadline };
     post("round", { round: challenge.round, kind: challenge.kind, steps: challenge.steps, deadline: challenge.deadline, computeMs: ms, stepsMs: api.pow_last_steps_ms(), commitMs: api.pow_last_commit_ms(), memoryMb: api.pow_memory_mb() });
   };
   const continueRound = (challenge) => {
@@ -62,6 +64,10 @@ async function run(url, module) {
   };
   const handle = (data) => {
     const tag = data[0];
+    if (lastCommit) {
+      post("network", { ...lastCommit, networkMs: performance.now() - lastCommit.at });
+      lastCommit = null;
+    }
     const challenge = nextChallenge(data);
     const ptr = api.pow_inbox(data.length);
     new Uint8Array(api.memory.buffer, ptr, data.length).set(data);

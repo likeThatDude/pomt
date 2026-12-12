@@ -35,6 +35,13 @@
   #status.bad .icon { background: var(--critical); }
   #status-detail { font-size: 13px; color: var(--text-secondary); margin-top: 4px; min-height: 1em; }
   .title { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .stats .card { margin: 0; }
+  .stat-body { font-size: 13px; color: var(--text-secondary); }
+  .stat-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  .stat-table td { padding: 2px 0; font-size: 13px; color: var(--text-secondary); }
+  .stat-table td.num { text-align: right; color: var(--text-primary); font-weight: 600; }
+  .stat-table th { font-size: 11px; font-weight: 400; color: var(--text-secondary); text-align: right; padding: 0 0 2px; }
   .phases { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
   .phase .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .phase .value small { font-size: 13px; font-weight: 400; color: var(--text-secondary); }
@@ -54,6 +61,7 @@
   .explain { font-size: 12px; color: var(--text-secondary); margin-top: 8px; line-height: 1.45; }
   details summary { cursor: pointer; font-size: 14px; color: var(--text-secondary); }
   pre { font-size: 12px; background: var(--surface-0); border-radius: 8px; padding: 8px; white-space: pre-wrap; margin: 8px 0 0; }
+  @media (max-width: 480px) { .stats { grid-template-columns: 1fr; } }
   @media (max-width: 480px) { .phases, .settings { grid-template-columns: repeat(2, 1fr); } #start { margin-left: 0; width: 100%; } }
 </style>
 </head>
@@ -89,6 +97,11 @@
 <section class="card">
   <div id="status"><span class="icon">•</span><span id="status-text">Готово к запуску</span></div>
   <div id="status-detail"></div>
+</section>
+
+<section class="stats">
+  <div class="card stat" id="stat-fill"><p class="title"><span class="swatch" style="background:var(--series-1)"></span>Заполнение</p><div class="stat-body">ещё не начато</div></div>
+  <div class="card stat" id="stat-hold"><p class="title"><span class="swatch" style="background:var(--series-2)"></span>Удержание</p><div class="stat-body">ещё не начато</div></div>
 </section>
 
 <section class="card">
@@ -235,6 +248,26 @@ function drawPhases() {
     document.getElementById(id).style.flexGrow = String(Math.max(part, 0));
   }
 }
+const phaseStats = {};
+function resetPhaseStats() {
+  for (const kind of ["fill", "hold"]) {
+    phaseStats[kind] = { rounds: 0, computeSum: 0, computeMax: 0, netRounds: 0, netSum: 0, netMax: 0, totalMax: 0, worstShare: 0 };
+    document.querySelector(`#stat-${kind} .stat-body`).textContent = "ещё не начато";
+  }
+}
+function phaseKey(kind) { return kind === "заполнение" ? "fill" : "hold"; }
+function drawPhaseStats(kind) {
+  const st = phaseStats[kind];
+  const avg = (sum, n) => n ? Math.round(sum / n) : "—";
+  const max = (v, n) => n ? Math.round(v) : "—";
+  const share = st.netRounds ? `${Math.round(st.worstShare * 100)}%` : "—";
+  document.querySelector(`#stat-${kind} .stat-body`).innerHTML =
+    `<table class="stat-table"><tr><td></td><th>средн.</th><th>макс.</th></tr>` +
+    `<tr><td>счёт раунда, мс</td><td class="num">${avg(st.computeSum, st.rounds)}</td><td class="num">${max(st.computeMax, st.rounds)}</td></tr>` +
+    `<tr><td>задержка сети, мс</td><td class="num">${avg(st.netSum, st.netRounds)}</td><td class="num">${max(st.netMax, st.netRounds)}</td></tr>` +
+    `<tr><td>счёт + сеть, мс</td><td class="num">${avg(st.computeSum + st.netSum, st.netRounds ? st.rounds : 0)}</td><td class="num">${max(st.totalMax, st.netRounds)}</td></tr>` +
+    `<tr><td>раундов / худший от срока</td><td class="num">${st.rounds}</td><td class="num">${share}</td></tr></table>`;
+}
 function sendReport() {
   if (reportSent) return;
   reportSent = true;
@@ -251,6 +284,7 @@ document.getElementById("start").onclick = () => {
   lines.length = 0;
   reportSent = false;
   roundsData.length = 0;
+  resetPhaseStats();
   Object.assign(phaseMarks, { start: performance.now(), fill: 0, session: 0, end: 0 });
   const phaseTimer = setInterval(drawPhases, 200);
   drawPhases();
@@ -289,9 +323,23 @@ document.getElementById("start").onclick = () => {
       worstRatio = Math.max(worstRatio, m.computeMs / m.deadline);
       write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}) из ${m.deadline} мс, память ${m.memoryMb} МБ`);
       roundsData.push({ round: m.round, kind: m.kind, ms: m.computeMs, deadline: m.deadline });
+      const statKind = phaseKey(m.kind);
+      phaseStats[statKind].rounds += 1;
+      phaseStats[statKind].computeSum += m.computeMs;
+      phaseStats[statKind].computeMax = Math.max(phaseStats[statKind].computeMax, m.computeMs);
+      drawPhaseStats(statKind);
       drawChart();
       const phase = m.kind === "заполнение" ? "Заполнение массива" : "Удержание памяти";
       setStatus("running", "…", `${phase}: раунд ${m.round}`, `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
+    } else if (m.type === "network") {
+      const st = phaseStats[phaseKey(m.kind)];
+      st.netRounds += 1;
+      st.netSum += m.networkMs;
+      st.netMax = Math.max(st.netMax, m.networkMs);
+      st.totalMax = Math.max(st.totalMax, m.computeMs + m.networkMs);
+      st.worstShare = Math.max(st.worstShare, (m.computeMs + m.networkMs) / m.deadline);
+      write(`раунд ${m.round}: сеть ${m.networkMs.toFixed(0)} мс, счёт + сеть ${(m.computeMs + m.networkMs).toFixed(0)} из ${m.deadline} мс`);
+      drawPhaseStats(phaseKey(m.kind));
     } else if (m.type === "done") {
       const total = ((performance.now() - started) / 1000).toFixed(1);
       const late = /опозданий: (\d+)/.exec(m.text)?.[1] ?? "?";
