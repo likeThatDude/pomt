@@ -60,6 +60,7 @@ struct Attacker {
     publish_writes: bool,
     tamper_block: Option<u64>,
     garbage_window: bool,
+    substitute_reads: bool,
     end_arena: Option<Arena>,
     final_state: State,
     start_state: State,
@@ -76,6 +77,7 @@ impl Attacker {
             publish_writes: false,
             tamper_block: None,
             garbage_window: false,
+            substitute_reads: false,
             end_arena: None,
             final_state: initial_state(seed),
             start_state: initial_state(seed),
@@ -104,6 +106,15 @@ impl Attacker {
         }
     }
 
+    fn read_addr(&self, addr: u64) -> u64 {
+        if self.substitute_reads { addr % LEAF_BLOCKS as u64 } else { addr }
+    }
+
+    fn read_value(&self, addr: u64, step: u32) -> &Block {
+        let source = if self.written_now(addr, step) { self.end_arena.as_ref().unwrap() } else { &self.arena };
+        &source.blocks()[self.read_addr(addr) as usize]
+    }
+
     fn compute_round(&mut self, plan: &RoundPlan, challenge: &Seed) -> Commitment {
         self.plan = *plan;
         self.start_state = absorb_challenge(&self.final_state, challenge);
@@ -119,7 +130,10 @@ impl Attacker {
                 &mut state,
                 BLOCKS,
                 self.key,
-                |a| Some(&source.blocks()[a as usize]),
+                |a| {
+                    let read_source = if self.written_now(a, j) { &working } else { &self.arena };
+                    Some(&read_source.blocks()[self.read_addr(a) as usize])
+                },
                 |w| Some(source.blocks()[w as usize]),
             )
             .unwrap();
@@ -157,7 +171,7 @@ impl Attacker {
             &mut state,
             BLOCKS,
             self.key,
-            |a| Some(self.value_at(a, last)),
+            |a| Some(self.read_value(a, last)),
             |w| Some(*self.value_at(w, last)),
         )
         .unwrap();
@@ -200,7 +214,7 @@ impl Attacker {
                     self.key,
                     |a| {
                         addrs.push(a);
-                        Some(self.value_at(a, j))
+                        Some(self.read_value(a, j))
                     },
                     |w| Some(*self.value_at(w, j)),
                 );
@@ -212,7 +226,7 @@ impl Attacker {
                         .iter()
                         .map(|&a| {
                             let side = if self.written_now(a, j) { TreeSide::New } else { TreeSide::Old };
-                            self.opening(side, a / LEAF_BLOCKS as u64)
+                            self.opening(side, self.read_addr(a) / LEAF_BLOCKS as u64)
                         })
                         .collect(),
                     old: self.opening(TreeSide::Old, w / LEAF_BLOCKS as u64),
@@ -603,6 +617,41 @@ fn garbage_in_write_window_with_honest_last_step_is_rejected() -> () {
     }
     attacker.garbage_window = true;
     assert!(run_attacker_round(&mut attacker, &mut server, &challenge_for(FILL_ROUNDS)).is_err());
+}
+
+#[test]
+fn reads_opened_from_a_different_leaf_are_rejected() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    attacker.substitute_reads = true;
+    let accepted = count_accepted_rounds(FILL_ROUNDS, |round| run_attacker_round(&mut attacker, &mut server, &challenge_for(round)));
+    assert_eq!(accepted, 0);
+}
+
+fn garbage_round_answered_with(steps: impl Fn(&Checks, u32) -> Vec<u32>) -> Result<(), String> {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..FILL_ROUNDS {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
+    }
+    attacker.garbage_window = true;
+    let challenge = challenge_for(FILL_ROUNDS);
+    let plan = server.begin_round(&challenge)?;
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
+    let answer = attacker.answer(&Checks {
+        steps: steps(&checks, plan.steps - 1),
+    });
+    server.verify(&answer)
+}
+
+#[test]
+fn answer_repeating_one_step_for_all_checks_is_rejected() -> () {
+    assert!(garbage_round_answered_with(|checks, last| vec![last; checks.steps.len()]).is_err());
+}
+
+#[test]
+fn answer_with_fewer_steps_than_checks_is_rejected() -> () {
+    assert!(garbage_round_answered_with(|_, _| Vec::new()).is_err());
 }
 
 fn fail_fill_round(client: &mut Client, server: &mut ServerSession, round: u32) -> Result<(), String> {
