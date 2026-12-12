@@ -238,7 +238,7 @@ document.getElementById("start").onclick = () => {
   write(`ядер: ${navigator.hardwareConcurrency ?? "?"}, память устройства: ${navigator.deviceMemory ?? "?"} ГБ`);
   const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?mb=" + mb;
   write(`массив ${mb} МБ`);
-  const worker = new Worker("worker.js");
+  const worker = new Worker("worker.js?v=" + Date.now());
   const started = performance.now();
   let fillMs = 0, sessionMs = 0, rounds = 0, peakMb = 0, worstRatio = 0;
   let finished = false;

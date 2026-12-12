@@ -19,7 +19,9 @@ use proto::pipeline::{NextRound, PipelineConfig, PipelineServer, Schedule, ToCli
 use proto::protocol::{SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage, decode_client, encode_server};
 use tokio::sync::Semaphore;
+use axum::http::{HeaderValue, header};
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeader;
 
 struct Config {
     bind: SocketAddr,
@@ -396,7 +398,7 @@ async fn main() {
         router = router.merge(reports);
     }
     let router = router
-        .fallback_service(ServeDir::new(web_dir))
+        .fallback_service(SetResponseHeader::overriding(ServeDir::new(web_dir), header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
         .with_state(app);
     if std::env::var("TLS").is_ok() {
         serve_tls(bind, router).await;
