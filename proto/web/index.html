@@ -18,6 +18,11 @@
   .viz-legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; margin-bottom: 4px; }
   .viz-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
   .viz-legend .dash { width: 14px; height: 0; border-top: 2px dashed var(--text-secondary); border-radius: 0; vertical-align: 3px; }
+  .phases { display: flex; gap: 16px; flex-wrap: wrap; margin: 6px 0; }
+  .phase .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .phase .name { font-size: 12px; color: var(--text-secondary); }
+  .timeline { display: flex; height: 14px; gap: 2px; margin: 4px 0 12px; }
+  .timeline div { border-radius: 3px; min-width: 2px; }
   #chart svg { display: block; width: 100%; height: 200px; }
   #chart text { font-size: 11px; fill: var(--text-secondary); }
   #tip { position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
@@ -32,6 +37,14 @@
 <button id="start">Запустить</button>
 <div id="summary"></div>
 <div class="viz-root" id="viz" hidden>
+  <div class="viz-title">Сколько длится, секунды</div>
+  <div class="phases">
+    <div class="phase"><div class="value" id="t-prep">0,0</div><div class="name">подключение и подготовка</div></div>
+    <div class="phase"><div class="value" id="t-fill">0,0</div><div class="name"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--series-1)"></i> заполнение</div></div>
+    <div class="phase"><div class="value" id="t-session">0,0</div><div class="name"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--series-2)"></i> сессия</div></div>
+    <div class="phase"><div class="value" id="t-total">0,0</div><div class="name">всего</div></div>
+  </div>
+  <div class="timeline"><div id="bar-prep" style="background:var(--grid)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
   <div class="viz-title">Время счёта каждого раунда и его срок, мс</div>
   <div class="viz-legend"><span><i style="background:var(--series-1)"></i>заполнение</span><span><i style="background:var(--series-2)"></i>сессия</span><span><i class="dash"></i>срок раунда</span></div>
   <div id="chart"></div>
@@ -106,6 +119,24 @@ function drawChart() {
   chart.appendChild(svg);
 }
 window.addEventListener("resize", drawChart);
+const phaseMarks = { start: 0, fill: 0, session: 0, end: 0 };
+function seconds(ms) { return (ms / 1000).toFixed(1).replace(".", ","); }
+function drawPhases() {
+  const now = phaseMarks.end || performance.now();
+  const fillAt = phaseMarks.fill || now;
+  const sessionAt = phaseMarks.session || now;
+  const prep = fillAt - phaseMarks.start;
+  const fill = phaseMarks.fill ? sessionAt - phaseMarks.fill : 0;
+  const session = phaseMarks.session ? now - phaseMarks.session : 0;
+  const total = now - phaseMarks.start;
+  document.getElementById("t-prep").textContent = seconds(prep);
+  document.getElementById("t-fill").textContent = seconds(fill);
+  document.getElementById("t-session").textContent = seconds(session);
+  document.getElementById("t-total").textContent = seconds(total);
+  for (const [id, part] of [["bar-prep", prep], ["bar-fill", fill], ["bar-session", session]]) {
+    document.getElementById(id).style.flexGrow = String(Math.max(part, 0));
+  }
+}
 function sendReport() {
   if (reportSent) return;
   reportSent = true;
@@ -119,6 +150,8 @@ document.getElementById("start").onclick = () => {
   lines.length = 0;
   reportSent = false;
   roundsData.length = 0;
+  Object.assign(phaseMarks, { start: performance.now(), fill: 0, session: 0, end: 0 });
+  const phaseTimer = setInterval(drawPhases, 200);
   document.getElementById("viz").hidden = false;
   drawChart();
   write(navigator.userAgent);
@@ -133,6 +166,9 @@ document.getElementById("start").onclick = () => {
   const finish = () => {
     if (finished) return;
     finished = true;
+    phaseMarks.end = performance.now();
+    clearInterval(phaseTimer);
+    drawPhases();
     worker.terminate();
     setTimeout(sendReport, 0);
     document.getElementById("start").disabled = false;
@@ -140,6 +176,8 @@ document.getElementById("start").onclick = () => {
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === "round") {
+      if (!phaseMarks.fill) phaseMarks.fill = performance.now() - m.computeMs;
+      if (m.kind !== "заполнение" && !phaseMarks.session) phaseMarks.session = performance.now() - m.computeMs;
       rounds += 1;
       peakMb = Math.max(peakMb, m.memoryMb);
       if (m.kind === "заполнение") fillMs += m.computeMs; else sessionMs += m.computeMs;
