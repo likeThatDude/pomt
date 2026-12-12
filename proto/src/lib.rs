@@ -132,7 +132,11 @@ pub fn fill_arena(seed: &Seed, log_blocks: u32) -> Arena {
 
 #[inline(always)]
 fn reduce_to_range(value: u64, range: u64) -> u64 {
-    ((value as u128 * range as u128) >> 64) as u64
+    if range <= 1 << 32 {
+        ((value >> 32) * range + (((value & 0xFFFF_FFFF) * range) >> 32)) >> 32
+    } else {
+        ((value as u128 * range as u128) >> 64) as u64
+    }
 }
 
 #[inline(always)]
@@ -304,20 +308,20 @@ fn absorb_read(acc: &mut [u64; 8], block: &Block, read_index: u32) {
     }
 }
 
-pub fn step_core(
+pub fn step_core<'a>(
     state: &mut State,
     block_count: u64,
     reads: u32,
     key: u64,
     w: u64,
-    mut read_value: impl FnMut(u64) -> Option<Block>,
+    mut read_value: impl FnMut(u64) -> Option<&'a Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     apply_round_key(state, key);
     let mut acc = load_state(state);
     for k in 0..reads {
         let block = read_value(next_read_address(&acc, block_count))?;
-        absorb_read(&mut acc, &block, k);
+        absorb_read(&mut acc, block, k);
     }
     permute_state(&mut acc);
     store_state(state, &acc);
@@ -360,27 +364,32 @@ impl StepKind {
     }
 }
 
-pub fn sweep_step_core(
+pub fn sweep_step_core<'a>(
     state: &mut State,
     index: u64,
     refs: u32,
     key: u64,
-    mut read_value: impl FnMut(u64) -> Option<Block>,
+    mut read_value: impl FnMut(u64) -> Option<&'a Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     apply_round_key(state, key);
     if index > 0 && refs > 0 {
         let words = load_state(state);
         let count = refs.min(MAX_SWEEP_REFS) as usize;
-        let mut blocks = [[0u8; BLOCK_BYTES]; MAX_SWEEP_REFS as usize];
+        let mut blocks: [&Block; MAX_SWEEP_REFS as usize] = [&[0u8; BLOCK_BYTES]; MAX_SWEEP_REFS as usize];
         for k in 0..count {
             blocks[k] = read_value(reduce_to_range(words[k], index))?;
         }
+        let mut touched = 0u64;
+        for block in blocks.iter().take(count) {
+            touched ^= read_word(*block, 0);
+        }
+        std::hint::black_box(touched);
         let mut sum = [0u64; 8];
         for (k, block) in blocks.iter().take(count).enumerate() {
             let turn = (7 * k as u32 + 1) % 64;
             for (w, acc) in sum.iter_mut().enumerate() {
-                *acc = acc.wrapping_add(read_word(block, w).rotate_left(turn));
+                *acc = acc.wrapping_add(read_word(*block, w).rotate_left(turn));
             }
         }
         let mut s = words;
@@ -395,13 +404,13 @@ pub fn sweep_step_core(
     Some((index, old, new))
 }
 
-pub fn plan_step_core(
+pub fn plan_step_core<'a>(
     kind: &StepKind,
     step: u32,
     state: &mut State,
     block_count: u64,
     key: u64,
-    read_value: impl FnMut(u64) -> Option<Block>,
+    read_value: impl FnMut(u64) -> Option<&'a Block>,
     old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     match *kind {
@@ -527,7 +536,7 @@ mod tests {
             8,
             round_key(&[seed_byte; 32]),
             seed_byte as u64,
-            |a| Some(arena.blocks()[a as usize]),
+            |a| Some(&arena.blocks()[a as usize]),
             |w| Some(arena.blocks()[w as usize]),
         )
         .unwrap();
@@ -558,6 +567,27 @@ mod tests {
             *word = z ^ (z >> 31);
         }
         acc
+    }
+
+    #[test]
+    fn reduce_to_range_matches_wide_multiplication() -> () {
+        let mut counter = 5u64;
+        let edge_values = [0u64, 1, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, u64::MAX - 1, u64::MAX];
+        let mut ranges = vec![1u64, 2, 3, 3000, (1 << 20) + 7, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, u64::MAX];
+        for _ in 0..8 {
+            ranges.extend(pseudo_random_acc(&mut counter).iter().map(|r| (r >> 32) + 1));
+        }
+        for &range in &ranges {
+            let wide = |value: u64| ((value as u128 * range as u128) >> 64) as u64;
+            for &value in &edge_values {
+                assert_eq!(reduce_to_range(value, range), wide(value), "value {value} range {range}");
+            }
+            for _ in 0..5_000 {
+                for value in pseudo_random_acc(&mut counter) {
+                    assert_eq!(reduce_to_range(value, range), wide(value), "value {value} range {range}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -96,11 +96,11 @@ impl Attacker {
         self.honest_reads && written_before(addr, step, &self.plan, BLOCKS)
     }
 
-    fn value_at(&self, addr: u64, step: u32) -> Block {
+    fn value_at(&self, addr: u64, step: u32) -> &Block {
         if self.written_now(addr, step) {
-            self.end_arena.as_ref().unwrap().blocks()[addr as usize]
+            &self.end_arena.as_ref().unwrap().blocks()[addr as usize]
         } else {
-            self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize]
         }
     }
 
@@ -119,7 +119,7 @@ impl Attacker {
                 &mut state,
                 BLOCKS,
                 self.key,
-                |a| Some(source.blocks()[a as usize]),
+                |a| Some(&source.blocks()[a as usize]),
                 |w| Some(source.blocks()[w as usize]),
             )
             .unwrap();
@@ -158,7 +158,7 @@ impl Attacker {
             BLOCKS,
             self.key,
             |a| Some(self.value_at(a, last)),
-            |w| Some(self.value_at(w, last)),
+            |w| Some(*self.value_at(w, last)),
         )
         .unwrap();
         self.end_arena.as_mut().unwrap().set_block(w, new);
@@ -202,7 +202,7 @@ impl Attacker {
                         addrs.push(a);
                         Some(self.value_at(a, j))
                     },
-                    |w| Some(self.value_at(w, j)),
+                    |w| Some(*self.value_at(w, j)),
                 );
                 let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, BLOCKS)) };
                 StepProof {
@@ -263,6 +263,33 @@ fn honest_client_passes_fill_and_session_rounds() -> () {
         run_client_round(&mut client, &mut server, &challenge, &challenge)
     });
     assert_eq!(accepted, FILL_ROUNDS + 12);
+}
+
+#[test]
+fn honest_rounds_produce_the_reference_states_and_roots() -> () {
+    let mut client = Client::new(&[7u8; 32], BLOCKS);
+    let chunk = SWEEP.chunk_steps as u64;
+    let sweep_round = |start: u64, refs: u32| RoundPlan {
+        kind: StepKind::Sweep { refs, start },
+        steps: chunk.min(BLOCKS - start) as u32,
+    };
+    let mut plans: Vec<RoundPlan> = (0..BLOCKS.div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.first_refs)).collect();
+    plans.extend((0..BLOCKS.div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.second_refs)));
+    plans.extend((0..4u64).map(|r| RoundPlan {
+        kind: StepKind::Session {
+            reads: READS,
+            start: (r * STEPS as u64) % BLOCKS,
+        },
+        steps: STEPS,
+    }));
+    let mut transcript = blake3::Hasher::new();
+    for (round, plan) in plans.iter().enumerate() {
+        client.run_round(plan, &challenge_for(round as u32));
+        let commitment = client.commit();
+        transcript.update(&commitment.final_state);
+        transcript.update(&commitment.arena_root);
+    }
+    assert_eq!(transcript.finalize().to_hex().as_str(), "9560b79b28ae4a682c8b6e2043fd82a9638a73345bb59bdd0829410cdfea9b83");
 }
 
 #[test]

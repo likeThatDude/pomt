@@ -244,7 +244,7 @@ impl Client {
                 &mut state,
                 block_count,
                 self.key,
-                |a| Some(arena.blocks()[a as usize]),
+                |a| Some(&arena.blocks()[a as usize]),
                 |w| Some(arena.blocks()[w as usize]),
             )
             .unwrap();
@@ -269,18 +269,18 @@ impl Client {
         commitment
     }
 
-    fn start_value(&self, addr: u64) -> Block {
+    fn start_value(&self, addr: u64) -> &Block {
         let offset = window_offset(addr, &self.plan, self.block_count());
         if offset < self.plan.steps as u64 {
-            self.old_blocks[offset as usize]
+            &self.old_blocks[offset as usize]
         } else {
-            self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize]
         }
     }
 
-    fn value_at(&self, addr: u64, step: u32) -> Block {
+    fn value_at(&self, addr: u64, step: u32) -> &Block {
         if written_before(addr, step, &self.plan, self.block_count()) {
-            self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize]
         } else {
             self.start_value(addr)
         }
@@ -290,7 +290,7 @@ impl Client {
         LeafOpening {
             side: TreeSide::Old,
             leaf,
-            blocks: (0..LEAF_BLOCKS as u64).map(|b| self.start_value(leaf * LEAF_BLOCKS as u64 + b)).collect(),
+            blocks: (0..LEAF_BLOCKS as u64).map(|b| *self.start_value(leaf * LEAF_BLOCKS as u64 + b)).collect(),
         }
     }
 
@@ -330,7 +330,7 @@ impl Client {
                 addrs.push(a);
                 Some(self.value_at(a, j))
             },
-            |w| Some(self.value_at(w, j)),
+            |w| Some(*self.value_at(w, j)),
         );
         StepProof {
             index: j,
@@ -511,11 +511,11 @@ impl ServerSession {
         checks
     }
 
-    fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<Block> {
+    fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<&Block> {
         if opening.side != side || opening.leaf != addr / LEAF_BLOCKS as u64 || opening.blocks.len() != LEAF_BLOCKS {
             return None;
         }
-        Some(opening.blocks[(addr % LEAF_BLOCKS as u64) as usize])
+        Some(&opening.blocks[(addr % LEAF_BLOCKS as u64) as usize])
     }
 
     fn verify_step(&self, plan: &RoundPlan, proof: &StepProof, commitment: &Commitment) -> Result<(), String> {
@@ -527,7 +527,7 @@ impl ServerSession {
             (Some(before), j) if j > 0 => {
                 let previous = plan.kind.write_position(j - 1, n);
                 let block = Self::open_block(before, TreeSide::New, previous).ok_or(format!("step {j}: bad previous block"))?;
-                state_after_write(&block)
+                state_after_write(block)
             }
             _ => return Err(format!("step {j}: bad previous state")),
         };
@@ -543,12 +543,12 @@ impl ServerSession {
             n,
             self.key,
             |a| reads.next().and_then(|o| Self::open_block(o, side_for(a), a)),
-            |addr| Self::open_block(&proof.old, TreeSide::Old, addr),
+            |addr| Self::open_block(&proof.old, TreeSide::Old, addr).copied(),
         );
         let Some((written, _, new)) = result else {
             return Err(format!("step {j}: bad read or old value"));
         };
-        if written != w || Self::open_block(&proof.after, TreeSide::New, w) != Some(new) {
+        if written != w || Self::open_block(&proof.after, TreeSide::New, w) != Some(&new) {
             return Err(format!("step {j}: written block not in new arena root"));
         }
         if j + 1 == plan.steps && state != commitment.final_state {

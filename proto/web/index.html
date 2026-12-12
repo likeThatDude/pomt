@@ -44,6 +44,7 @@
   .chart-wrap { position: relative; }
   #chart svg { display: block; width: 100%; height: 210px; }
   #chart text { font-size: 11px; fill: var(--text-secondary); }
+  #chart .deadline-label { font-size: 11px; font-weight: 600; fill: var(--text-primary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; }
   #chart .empty { font-size: 13px; fill: var(--text-secondary); }
   #tip { position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
     border: 1px solid var(--grid); border-radius: 8px; padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; box-shadow: 0 2px 6px rgba(0,0,0,.1); }
@@ -89,9 +90,9 @@
 
 <section class="card">
   <p class="title">Время каждого раунда и его срок, мс</p>
-  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание</span><span><span class="dash"></span>срок раунда</span></div>
+  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание</span><span><span class="dash"></span>срок раунда: не успел, и проверка отклонена</span></div>
   <div class="chart-wrap" id="viz"><div id="chart"></div><div id="tip"></div></div>
-  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. <b>Удержание</b>: сервер раз за разом присылает новое число, и ответить можно, только если весь массив лежит в памяти. Чем ниже столбик относительно пунктира, тем больше запас.</p>
+  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. <b>Удержание</b>: сервер раз за разом присылает новое число, и ответить можно, только если весь массив лежит в памяти. Столбик показывает, сколько устройство считало раунд, пунктир показывает срок. Чем больше промежуток между ними, тем больше запас.</p>
 </section>
 
 <section class="card">
@@ -175,6 +176,12 @@ function drawChart() {
     hit.addEventListener("pointerdown", show);
     hit.addEventListener("pointerleave", () => { document.getElementById("tip").style.display = "none"; });
     svg.appendChild(hit);
+  });
+  roundsData.forEach((r, i) => {
+    if (i > 0 && roundsData[i - 1].deadline === r.deadline) return;
+    const label = svgNode("text", { x: left + i * slot + 2, y: y(r.deadline) - 5, class: "deadline-label" });
+    label.textContent = `срок ${r.deadline} мс`;
+    svg.appendChild(label);
   });
   if (roundsData.length) {
     const first = svgNode("text", { x: left, y: height - 4 });
