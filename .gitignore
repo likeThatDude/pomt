@@ -1,3 +1,4 @@
 proto/target/
 bench/memlat
 .DS_Store
+proto/reports/

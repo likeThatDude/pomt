@@ -44,7 +44,7 @@ fn main() {
         let t1 = Instant::now();
         let commitment = client.commit();
         let t_commit = t1.elapsed().as_secs_f64();
-        let round_checks = server.accept_commitment(commitment, checks, checks);
+        let round_checks = server.accept_commitment(commitment, checks);
         let answer = client.answer(&round_checks);
         let t3 = Instant::now();
         let verdict = server.verify(&answer);

@@ -8,7 +8,9 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use proto::StepKind;
 use proto::protocol::{ServerSession, SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, ServerMessage, decode_client, encode_server};
@@ -61,10 +63,10 @@ fn load_config() -> Config {
         checks: env_number("CHECKS", 8) as usize,
         session_seconds: env_number("SESSION_SECONDS", 30),
         setup_seconds: env_number("SETUP_SECONDS", 60),
-        session_step_ns: env_number("SESSION_STEP_NS", 2500),
-        sweep_step_ns: env_number("SWEEP_STEP_NS", 1000),
-        slack_ms: env_number("SLACK_MS", 1000),
-        answer_ms: env_number("ANSWER_MS", 5000),
+        session_step_ns: env_number("SESSION_STEP_NS", 3200),
+        sweep_step_ns: env_number("SWEEP_STEP_NS", 2000),
+        slack_ms: env_number("SLACK_MS", 300),
+        answer_ms: env_number("ANSWER_MS", 2000),
         max_sessions: env_number("MAX_SESSIONS", 32) as usize,
         fill_chunks: chunks,
         client_sizes_mb: std::env::var("TEST_CLIENT_SIZES_MB")
@@ -178,7 +180,7 @@ async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64
         let ClientMessage::Commit(commitment) = commit_message else {
             return Err(format!("round {round}: expected commitment"));
         };
-        let checks = session.accept_commitment(commitment, config.checks, config.checks);
+        let checks = session.accept_commitment(commitment, config.checks);
         send(socket, &ServerMessage::Checks(checks)).await?;
         let checks_at = Instant::now();
         let (answer_message, answer_bytes) = receive(socket, Duration::from_millis(config.answer_ms))
@@ -277,8 +279,17 @@ async fn main() {
         active: AtomicUsize::new(0),
         next_id: AtomicU64::new(1),
     });
-    let router = Router::new()
-        .route("/ws", get(upgrade))
+    let mut router = Router::new().route("/ws", get(upgrade));
+    if let Ok(dir) = std::env::var("REPORT_DIR") {
+        std::fs::create_dir_all(&dir).expect("cannot create REPORT_DIR");
+        println!("test reports are saved to {dir}");
+        let reports = Router::new()
+            .route("/report", post(save_report))
+            .layer(DefaultBodyLimit::max(MAX_REPORT_BYTES))
+            .with_state(Arc::new(ReportDir { dir, next: AtomicU64::new(1) }));
+        router = router.merge(reports);
+    }
+    let router = router
         .fallback_service(ServeDir::new(web_dir))
         .with_state(app);
     if std::env::var("TLS").is_ok() {
@@ -286,5 +297,25 @@ async fn main() {
     } else {
         let listener = tokio::net::TcpListener::bind(bind).await.expect("cannot bind");
         axum::serve(listener, router).await.unwrap();
+    }
+}
+
+const MAX_REPORT_BYTES: usize = 256 * 1024;
+
+struct ReportDir {
+    dir: String,
+    next: AtomicU64,
+}
+
+async fn save_report(State(reports): State<Arc<ReportDir>>, body: String) -> StatusCode {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let number = reports.next.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{}/{stamp}-{number}.txt", reports.dir);
+    match tokio::fs::write(&path, body).await {
+        Ok(()) => {
+            println!("test report saved: {path}");
+            StatusCode::NO_CONTENT
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

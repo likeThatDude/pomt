@@ -237,6 +237,15 @@ pub enum WriteMix {
 
 const WRITE_TWEAK: u64 = 0x5752_4954_455f_5631;
 
+pub fn state_after_write(new: &Block) -> State {
+    let mut next = load_state(new);
+    next[7] ^= WRITE_TWEAK;
+    permute_state(&mut next);
+    let mut state = [0u8; STATE_BYTES];
+    store_state(&mut state, &next);
+    state
+}
+
 #[inline(always)]
 fn write_light(state: &mut State, old: &Block) -> Block {
     let mut input = load_state(state);
@@ -251,9 +260,7 @@ fn write_light(state: &mut State, old: &Block) -> Block {
     }
     let mut new = [0u8; BLOCK_BYTES];
     store_state(&mut new, &next);
-    next[7] ^= WRITE_TWEAK;
-    permute_state(&mut next);
-    store_state(state, &next);
+    *state = state_after_write(&new);
     new
 }
 
@@ -274,38 +281,70 @@ fn write_block(state: &mut State, old: &Block, read_mix: Mix, write_mix: WriteMi
     }
 }
 
+#[inline(always)]
+fn next_read_address(acc: &[u64; 8], block_count: u64) -> u64 {
+    let mut x = 0u64;
+    for (i, word) in acc.iter().enumerate() {
+        x ^= word.rotate_left(i as u32 * 8 + 5);
+    }
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((x >> 32) * block_count) >> 32
+}
+
+#[inline(always)]
+fn absorb_read(acc: &mut [u64; 8], block: &Block, read_index: u32) {
+    for (i, word) in acc.iter_mut().enumerate() {
+        let turn = (7 * read_index + 1 + 8 * i as u32) % 64;
+        *word = word.wrapping_add(read_word(block, i).rotate_left(turn));
+    }
+}
+
 pub fn step_core(
     state: &mut State,
     block_count: u64,
     reads: u32,
     key: u64,
+    w: u64,
     mut read_value: impl FnMut(u64) -> Option<Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     apply_round_key(state, key);
-    for _ in 0..reads {
-        let addr = address_from(state, 0, block_count);
-        let block = read_value(addr)?;
-        mix_light(state, &block);
+    let mut acc = load_state(state);
+    for k in 0..reads {
+        let block = read_value(next_read_address(&acc, block_count))?;
+        absorb_read(&mut acc, &block, k);
     }
-    let w = address_from(state, 1, block_count);
+    permute_state(&mut acc);
+    store_state(state, &acc);
     let old = old_value(w)?;
     let new = write_light(state, &old);
     Some((w, old, new))
 }
 
 pub const MAX_SWEEP_REFS: u32 = 8;
+pub const MAX_SESSION_READS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
-    Session { reads: u32 },
+    Session { reads: u32, start: u64 },
     Sweep { refs: u32, start: u64 },
 }
 
 impl StepKind {
+    pub fn window_start(&self) -> u64 {
+        match *self {
+            StepKind::Session { start, .. } | StepKind::Sweep { start, .. } => start,
+        }
+    }
+
+    pub fn write_position(&self, step: u32, block_count: u64) -> u64 {
+        (self.window_start() + step as u64) % block_count
+    }
+
     pub fn reads_at(&self, step: u32) -> u32 {
         match *self {
-            StepKind::Session { reads } => reads,
+            StepKind::Session { reads, .. } => reads,
             StepKind::Sweep { refs, start } => {
                 if start + step as u64 == 0 {
                     0
@@ -358,7 +397,9 @@ pub fn plan_step_core(
     old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
     match *kind {
-        StepKind::Session { reads } => step_core(state, block_count, reads, key, read_value, old_value),
+        StepKind::Session { reads, start } => {
+            step_core(state, block_count, reads, key, (start + step as u64) % block_count, read_value, old_value)
+        }
         StepKind::Sweep { refs, start } => sweep_step_core(state, start + step as u64, refs, key, read_value, old_value),
     }
 }
@@ -477,6 +518,7 @@ mod tests {
             arena.block_count(),
             8,
             round_key(&[seed_byte; 32]),
+            seed_byte as u64,
             |a| Some(arena.blocks()[a as usize]),
             |w| Some(arena.blocks()[w as usize]),
         )
@@ -496,5 +538,54 @@ mod tests {
             mix_light(&mut guess, &swapped);
             assert_ne!(&guess[..32], &new[32..], "seed {seed_byte}");
         }
+    }
+
+    fn pseudo_random_acc(counter: &mut u64) -> [u64; 8] {
+        let mut acc = [0u64; 8];
+        for word in acc.iter_mut() {
+            *counter = counter.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *counter;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *word = z ^ (z >> 31);
+        }
+        acc
+    }
+
+    #[test]
+    fn read_address_is_in_range_uniform_and_sensitive_to_every_bit() -> () {
+        let mut counter = 1u64;
+        for block_count in [1u64, 3, 3000, (1 << 20) + 7, 1 << 32] {
+            for _ in 0..100_000 {
+                let acc = pseudo_random_acc(&mut counter);
+                assert!(next_read_address(&acc, block_count) < block_count, "block count {block_count}");
+            }
+        }
+
+        let mut bins = vec![0u64; 3000];
+        for _ in 0..300_000 {
+            bins[next_read_address(&pseudo_random_acc(&mut counter), 3000) as usize] += 1;
+        }
+        let chi_squared: f64 = bins.iter().map(|&n| (n as f64 - 100.0).powi(2) / 100.0).sum();
+        assert!(chi_squared < 3300.0, "chi squared {chi_squared}");
+
+        let block_count = (1u64 << 20) + 7;
+        let mut unchanged = 0u64;
+        let mut total = 0u64;
+        for _ in 0..200 {
+            let acc = pseudo_random_acc(&mut counter);
+            let base = next_read_address(&acc, block_count);
+            for word in 0..8 {
+                for bit in 0..64 {
+                    let mut flipped = acc;
+                    flipped[word] ^= 1 << bit;
+                    if next_read_address(&flipped, block_count) == base {
+                        unchanged += 1;
+                    }
+                    total += 1;
+                }
+            }
+        }
+        assert!(unchanged * 100 < total, "unchanged {unchanged} of {total}");
     }
 }
