@@ -108,6 +108,17 @@ pub fn write_window(plan: &RoundPlan, block_count: u64) -> BlockWindow {
     }
 }
 
+fn written_leaves(plan: &RoundPlan, block_count: u64) -> Vec<u64> {
+    let leaf = LEAF_BLOCKS as u64;
+    let start = plan.kind.window_start() % block_count;
+    let stop = start + (plan.steps as u64).min(block_count);
+    if stop <= block_count {
+        (start / leaf..stop.div_ceil(leaf)).collect()
+    } else {
+        (0..(stop - block_count).div_ceil(leaf)).chain(start / leaf..block_count.div_ceil(leaf)).collect()
+    }
+}
+
 fn add_claim(map: &mut BTreeMap<u64, Hash>, index: u64, hash: Hash) -> bool {
     match map.insert(index, hash) {
         Some(previous) => previous == hash,
@@ -255,10 +266,7 @@ impl Client {
     }
 
     pub fn commit(&mut self) -> Commitment {
-        let block_count = self.block_count();
-        let dirty: Vec<u64> = (0..self.plan.steps)
-            .map(|j| self.plan.kind.write_position(j, block_count) / LEAF_BLOCKS as u64)
-            .collect();
+        let dirty = written_leaves(&self.plan, self.block_count());
         let overlay = self.tree.compute_overlay(dirty, ArenaLeaves(&self.arena));
         let commitment = Commitment {
             final_state: self.state,

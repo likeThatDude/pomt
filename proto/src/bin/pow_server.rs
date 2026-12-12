@@ -11,6 +11,9 @@ use axum::response::IntoResponse;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
+use axum_server::accept::NoDelayAcceptor;
+use axum_server::tls_rustls::RustlsAcceptor;
 use proto::StepKind;
 use proto::protocol::{ServerSession, SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, ServerMessage, decode_client, encode_server};
@@ -266,7 +269,11 @@ async fn serve_tls(bind: SocketAddr, router: Router) {
     .await
     .expect("bad certificate");
     println!("TLS on with a self-signed certificate for {}", names.join(", "));
-    axum_server::bind_rustls(bind, config).serve(router.into_make_service()).await.unwrap();
+    axum_server::bind(bind)
+        .acceptor(RustlsAcceptor::new(config).acceptor(NoDelayAcceptor::new()))
+        .serve(router.into_make_service())
+        .await
+        .unwrap();
 }
 
 #[tokio::main]
@@ -322,7 +329,9 @@ async fn main() {
     if std::env::var("TLS").is_ok() {
         serve_tls(bind, router).await;
     } else {
-        let listener = tokio::net::TcpListener::bind(bind).await.expect("cannot bind");
+        let listener = tokio::net::TcpListener::bind(bind).await.expect("cannot bind").tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
         axum::serve(listener, router).await.unwrap();
     }
 }

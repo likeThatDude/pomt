@@ -333,6 +333,10 @@ pub fn step_core<'a>(
 pub const MAX_SWEEP_REFS: u32 = 8;
 pub const MAX_SESSION_READS: u32 = 16;
 
+fn sweep_read_count(refs: u32) -> u32 {
+    refs.min(MAX_SWEEP_REFS)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Session { reads: u32, start: u64 },
@@ -357,7 +361,7 @@ impl StepKind {
                 if start + step as u64 == 0 {
                     0
                 } else {
-                    refs
+                    sweep_read_count(refs)
                 }
             }
         }
@@ -375,7 +379,7 @@ pub fn sweep_step_core<'a>(
     apply_round_key(state, key);
     if index > 0 && refs > 0 {
         let words = load_state(state);
-        let count = refs.min(MAX_SWEEP_REFS) as usize;
+        let count = sweep_read_count(refs) as usize;
         let mut blocks: [&Block; MAX_SWEEP_REFS as usize] = [&[0u8; BLOCK_BYTES]; MAX_SWEEP_REFS as usize];
         for k in 0..count {
             blocks[k] = read_value(reduce_to_range(words[k], index))?;

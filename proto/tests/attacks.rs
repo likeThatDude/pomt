@@ -401,6 +401,18 @@ fn unchanged_arena_root_is_rejected() -> () {
 }
 
 #[test]
+fn commitment_with_wrong_final_state_is_rejected() -> () {
+    let (mut client, mut server) = start_session();
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    client.run_round(&plan, &challenge);
+    let mut commitment = client.commit();
+    commitment.final_state[0] ^= 1;
+    let checks = server.accept_commitment(commitment, 16);
+    assert_eq!(server.verify(&client.answer(&checks)), Err("last step does not match final state".to_string()));
+}
+
+#[test]
 fn block_changed_outside_the_write_window_is_rejected() -> () {
     let mut server = new_server();
     let mut attacker = honest_attacker(&server.seed());
