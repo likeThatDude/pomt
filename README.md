@@ -46,6 +46,10 @@ TEST_CLIENT_SIZES_MB=64,128,256,512 WEB_DIR=web cargo run --release --bin pow_se
 For phones on the local network use `TLS=1 TLS_NAMES=<your LAN IP> PORT=8443`
 (Safari disables JIT for plain-HTTP pages outside localhost).
 
+## Credit
+
+PoMT was designed by [likeThatDude](https://github.com/likeThatDude). If you use it or build on the design, please keep the [NOTICE](NOTICE) and cite it via [CITATION.cff](CITATION.cff) (GitHub: "Cite this repository").
+
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

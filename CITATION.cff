@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use PoMT or build upon its design, please cite it as below."
+title: "PoMT: Proof of Memory-Time"
+abstract: >-
+  An interactive proof of work for login protection: the client must hold a
+  large array in RAM for a server-chosen time, so the cost of one attempt is
+  memory x time. Latency-bound steps keep weak and strong devices within ~2x.
+type: software
+authors:
+  - alias: likeThatDude
+repository-code: "https://github.com/likeThatDude/pomt"
+url: "https://github.com/likeThatDude/pomt"
+license:
+  - MIT
+  - Apache-2.0
+version: "0.1.0"
+date-released: "2026-12-12"
+keywords:
+  - proof of work
+  - memory-hard
+  - brute-force protection
+  - webassembly
