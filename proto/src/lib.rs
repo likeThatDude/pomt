@@ -367,12 +367,16 @@ pub fn sweep_step_core(
     apply_round_key(state, key);
     if index > 0 && refs > 0 {
         let words = load_state(state);
+        let count = refs.min(MAX_SWEEP_REFS) as usize;
+        let mut blocks = [[0u8; BLOCK_BYTES]; MAX_SWEEP_REFS as usize];
+        for k in 0..count {
+            blocks[k] = read_value(reduce_to_range(words[k], index))?;
+        }
         let mut sum = [0u64; 8];
-        for k in 0..refs.min(MAX_SWEEP_REFS) as usize {
-            let block = read_value(reduce_to_range(words[k], index))?;
+        for (k, block) in blocks.iter().take(count).enumerate() {
             let turn = (7 * k as u32 + 1) % 64;
             for (w, acc) in sum.iter_mut().enumerate() {
-                *acc = acc.wrapping_add(read_word(&block, w).rotate_left(turn));
+                *acc = acc.wrapping_add(read_word(block, w).rotate_left(turn));
             }
         }
         let mut s = words;
