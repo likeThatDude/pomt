@@ -9,6 +9,19 @@
   button { font-size: 18px; padding: 10px 18px; }
   #summary { font-size: 18px; margin: 12px 0; font-weight: 600; }
   pre { font-size: 12px; background: #f4f4f4; padding: 8px; white-space: pre-wrap; }
+  .viz-root {
+    --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666; --grid: #e6e6e6;
+    --series-1: #257de0; --series-2: #f47230;
+    background: var(--surface-1); color: var(--text-primary); position: relative; margin: 8px 0;
+  }
+  .viz-title { font-size: 14px; font-weight: 600; margin: 4px 0; }
+  .viz-legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; margin-bottom: 4px; }
+  .viz-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .viz-legend .dash { width: 14px; height: 0; border-top: 2px dashed var(--text-secondary); border-radius: 0; vertical-align: 3px; }
+  #chart svg { display: block; width: 100%; height: 200px; }
+  #chart text { font-size: 11px; fill: var(--text-secondary); }
+  #tip { position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--grid); border-radius: 6px; padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -18,6 +31,12 @@
 <label><input type="checkbox" id="nosimd"> без SIMD</label>
 <button id="start">Запустить</button>
 <div id="summary"></div>
+<div class="viz-root" id="viz" hidden>
+  <div class="viz-title">Время счёта каждого раунда и его срок, мс</div>
+  <div class="viz-legend"><span><i style="background:var(--series-1)"></i>заполнение</span><span><i style="background:var(--series-2)"></i>сессия</span><span><i class="dash"></i>срок раунда</span></div>
+  <div id="chart"></div>
+  <div id="tip"></div>
+</div>
 <pre id="log"></pre>
 <script>
 const log = document.getElementById("log");
@@ -25,6 +44,68 @@ const summary = document.getElementById("summary");
 const lines = [];
 function write(line) { lines.push(line); log.textContent = lines.join("\n"); }
 let reportSent = false;
+const roundsData = [];
+const SVG = "http://www.w3.org/2000/svg";
+function svgNode(name, attrs) {
+  const node = document.createElementNS(SVG, name);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
+function niceCeiling(value) {
+  const step = Math.pow(10, Math.floor(Math.log10(value)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * step >= value) return m * step;
+  return 10 * step;
+}
+function drawChart() {
+  const chart = document.getElementById("chart");
+  chart.textContent = "";
+  if (roundsData.length === 0) return;
+  const width = chart.clientWidth || 600, height = 200;
+  const left = 40, right = 6, top = 6, bottom = 20;
+  const maxMs = niceCeiling(Math.max(...roundsData.map(r => Math.max(r.ms, r.deadline))) * 1.05);
+  const plotW = width - left - right, plotH = height - top - bottom;
+  const y = v => top + plotH - (v / maxMs) * plotH;
+  const slot = plotW / Math.max(roundsData.length, 20);
+  const svg = svgNode("svg", { viewBox: `0 0 ${width} ${height}` });
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxMs / 4) * i;
+    svg.appendChild(svgNode("line", { x1: left, x2: width - right, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }));
+    const label = svgNode("text", { x: left - 4, y: y(v) + 4, "text-anchor": "end" });
+    label.textContent = Math.round(v);
+    svg.appendChild(label);
+  }
+  roundsData.forEach((r, i) => {
+    const x = left + i * slot;
+    const barW = Math.max(slot - 2, 1);
+    const h = Math.max(y(0) - y(r.ms), 1);
+    const bar = svgNode("rect", { x, y: y(r.ms), width: barW, height: h, rx: Math.min(2, barW / 2),
+      fill: r.kind === "заполнение" ? "var(--series-1)" : "var(--series-2)" });
+    svg.appendChild(bar);
+    svg.appendChild(svgNode("line", { x1: x - 1, x2: x + slot - 1, y1: y(r.deadline), y2: y(r.deadline),
+      stroke: "var(--text-secondary)", "stroke-width": 2, "stroke-dasharray": "4 3" }));
+    const hit = svgNode("rect", { x: x - 1, y: top, width: slot, height: plotH, fill: "transparent" });
+    const show = (e) => {
+      const tip = document.getElementById("tip");
+      tip.textContent = `раунд ${r.round}, ${r.kind}: ${Math.round(r.ms)} мс из ${r.deadline} (${Math.round(r.ms / r.deadline * 100)}%)`;
+      tip.style.display = "block";
+      const box = document.getElementById("viz").getBoundingClientRect();
+      tip.style.left = Math.min(e.clientX - box.left + 8, box.width - tip.offsetWidth) + "px";
+      tip.style.top = (e.clientY - box.top - 30) + "px";
+    };
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("pointerdown", show);
+    hit.addEventListener("pointerleave", () => { document.getElementById("tip").style.display = "none"; });
+    svg.appendChild(hit);
+  });
+  const first = svgNode("text", { x: left, y: height - 4 });
+  first.textContent = "раунд " + roundsData[0].round;
+  svg.appendChild(first);
+  const last = svgNode("text", { x: left + (roundsData.length - 1) * slot + slot, y: height - 4, "text-anchor": "end" });
+  last.textContent = String(roundsData[roundsData.length - 1].round);
+  svg.appendChild(last);
+  chart.appendChild(svg);
+}
+window.addEventListener("resize", drawChart);
 function sendReport() {
   if (reportSent) return;
   reportSent = true;
@@ -37,6 +118,9 @@ document.getElementById("start").onclick = () => {
   document.getElementById("start").disabled = true;
   lines.length = 0;
   reportSent = false;
+  roundsData.length = 0;
+  document.getElementById("viz").hidden = false;
+  drawChart();
   write(navigator.userAgent);
   write(`ядер: ${navigator.hardwareConcurrency ?? "?"}, память устройства: ${navigator.deviceMemory ?? "?"} ГБ`);
   const mb = document.getElementById("size").value;
@@ -61,6 +145,8 @@ document.getElementById("start").onclick = () => {
       if (m.kind === "заполнение") fillMs += m.computeMs; else sessionMs += m.computeMs;
       worstRatio = Math.max(worstRatio, m.computeMs / m.deadline);
       write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}) из ${m.deadline} мс, память ${m.memoryMb} МБ`);
+      roundsData.push({ round: m.round, kind: m.kind, ms: m.computeMs, deadline: m.deadline });
+      drawChart();
       summary.textContent = `идёт: раунд ${m.round}, ${((performance.now() - started) / 1000).toFixed(0)} с`;
     } else if (m.type === "done") {
       const total = ((performance.now() - started) / 1000).toFixed(1);
