@@ -30,7 +30,6 @@ not by orders of magnitude. Measured round time at 256 MB: Mac M4 0.35 s, iPhone
 - `proto/src/bin/pow_server.rs` - WebSocket test server (axum, optional self-signed TLS)
 - `proto/web/` - browser client (WASM in a Web Worker) and test pages
 - `proto/tests/attacks.rs` - attack tests (frozen arena, stale reads, forged proofs, ...)
-- `docs/research/` - design notes, measurements and security reviews (in Russian)
 
 ## Run
 
