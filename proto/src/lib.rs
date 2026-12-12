@@ -465,6 +465,8 @@ pub fn run_steps_interleaved(arenas: &mut [Arena], states: &mut [State], steps: 
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod blake3x4;
 pub mod driver;
 pub mod merkle;
 pub mod parallel;

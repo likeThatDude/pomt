@@ -13,7 +13,7 @@ fn zero_leaf_hash() -> Hash {
 }
 
 pub fn hash_leaf(index: u64, blocks: &[Block]) -> Hash {
-    if blocks.iter().all(|b| b.iter().all(|&x| x == 0)) {
+    if is_zero_leaf(blocks) {
         return zero_leaf_hash();
     }
     let mut input = [0u8; 9 + LEAF_BLOCKS * BLOCK_BYTES];
@@ -26,6 +26,26 @@ pub fn hash_leaf(index: u64, blocks: &[Block]) -> Hash {
     *blake3::hash(&input[..used]).as_bytes()
 }
 
+fn is_zero_leaf(blocks: &[Block]) -> bool {
+    blocks.iter().all(|b| b.iter().all(|&x| x == 0))
+}
+
+pub fn hash_leaves_x4(indices: [u64; 4], blocks: [&[Block]; 4], out: &mut [Hash; 4]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if blocks.iter().all(|b| b.len() == LEAF_BLOCKS) {
+        crate::blake3x4::leaves(indices, blocks.map(|b| b.as_flattened().try_into().unwrap()), out);
+        for (hash, leaf) in out.iter_mut().zip(blocks) {
+            if is_zero_leaf(leaf) {
+                *hash = zero_leaf_hash();
+            }
+        }
+        return;
+    }
+    for k in 0..4 {
+        out[k] = hash_leaf(indices[k], blocks[k]);
+    }
+}
+
 const NODE_KEY: [u8; 32] = *b"new-pow merkle node key, v1.....";
 
 pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
@@ -33,6 +53,74 @@ pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
     input[..32].copy_from_slice(left);
     input[32..].copy_from_slice(right);
     *blake3::keyed_hash(&NODE_KEY, &input).as_bytes()
+}
+
+pub fn hash_nodes_x4(left: [&Hash; 4], right: [&Hash; 4], out: &mut [Hash; 4]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    crate::blake3x4::nodes(&NODE_KEY, left, right, out);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for k in 0..4 {
+        out[k] = hash_node(left[k], right[k]);
+    }
+}
+
+fn quad(hashes: &mut [Hash]) -> &mut [Hash; 4] {
+    hashes.try_into().unwrap()
+}
+
+fn hash_pairs(pairs: &[(Hash, Hash)]) -> Vec<Hash> {
+    let mut hashes = vec![[0u8; 32]; pairs.len()];
+    let mut outputs = hashes.chunks_exact_mut(4);
+    let mut inputs = pairs.chunks_exact(4);
+    for (out, four) in (&mut outputs).zip(&mut inputs) {
+        hash_nodes_x4([&four[0].0, &four[1].0, &four[2].0, &four[3].0], [&four[0].1, &four[1].1, &four[2].1, &four[3].1], quad(out));
+    }
+    for (out, (left, right)) in outputs.into_remainder().iter_mut().zip(inputs.remainder()) {
+        *out = hash_node(left, right);
+    }
+    hashes
+}
+
+fn hash_parents(level: &[Hash]) -> Vec<Hash> {
+    let mut hashes = vec![[0u8; 32]; level.len().div_ceil(2)];
+    let octets = level.chunks_exact(8);
+    let tail = octets.remainder();
+    let (full, rest) = hashes.split_at_mut(level.len() / 8 * 4);
+    for (out, octet) in full.chunks_exact_mut(4).zip(octets) {
+        hash_nodes_x4([&octet[0], &octet[2], &octet[4], &octet[6]], [&octet[1], &octet[3], &octet[5], &octet[7]], quad(out));
+    }
+    for (out, pair) in rest.iter_mut().zip(tail.chunks(2)) {
+        *out = hash_node(&pair[0], if pair.len() == 2 { &pair[1] } else { &pair[0] });
+    }
+    hashes
+}
+
+pub trait LeafHashes {
+    fn leaf_hash(&self, index: u64) -> Hash;
+
+    fn leaf_hashes_x4(&self, indices: [u64; 4], out: &mut [Hash; 4]) {
+        for k in 0..4 {
+            out[k] = self.leaf_hash(indices[k]);
+        }
+    }
+}
+
+impl<F: Fn(u64) -> Hash + ?Sized> LeafHashes for F {
+    fn leaf_hash(&self, index: u64) -> Hash {
+        self(index)
+    }
+}
+
+pub struct ArenaLeaves<'a>(pub &'a Arena);
+
+impl LeafHashes for ArenaLeaves<'_> {
+    fn leaf_hash(&self, index: u64) -> Hash {
+        hash_leaf(index, leaf_blocks(self.0, index))
+    }
+
+    fn leaf_hashes_x4(&self, indices: [u64; 4], out: &mut [Hash; 4]) {
+        hash_leaves_x4(indices, indices.map(|i| leaf_blocks(self.0, i)), out);
+    }
 }
 
 pub fn root_from_path(mut index: u64, leaf: Hash, siblings: &[Hash]) -> Hash {
@@ -132,18 +220,29 @@ pub fn multiproof_reaches_root(root: &Hash, leaf_count: u64, leaves: &BTreeMap<u
 
 fn reduce_group(mut level: Vec<Hash>, depth: usize) -> Hash {
     for _ in 0..depth {
-        level = level
-            .chunks(2)
-            .map(|pair| hash_node(&pair[0], if pair.len() == 2 { &pair[1] } else { &pair[0] }))
-            .collect();
+        level = hash_parents(&level);
     }
     level[0]
 }
 
-pub fn subtree_root(leaf_count: u64, depth: usize, index: u64, leaf_hash: &(impl Fn(u64) -> Hash + ?Sized)) -> Hash {
+fn hash_leaf_range(first: u64, last: u64, leaves: &(impl LeafHashes + ?Sized)) -> Vec<Hash> {
+    let mut hashes = vec![[0u8; 32]; (last - first) as usize];
+    let mut outputs = hashes.chunks_exact_mut(4);
+    let mut index = first;
+    for out in &mut outputs {
+        leaves.leaf_hashes_x4([index, index + 1, index + 2, index + 3], quad(out));
+        index += 4;
+    }
+    for (out, i) in outputs.into_remainder().iter_mut().zip(index..last) {
+        *out = leaves.leaf_hash(i);
+    }
+    hashes
+}
+
+pub fn subtree_root(leaf_count: u64, depth: usize, index: u64, leaves: &(impl LeafHashes + ?Sized)) -> Hash {
     let first = index << depth;
     let last = (first + (1u64 << depth)).min(leaf_count);
-    reduce_group((first..last).map(leaf_hash).collect(), depth)
+    reduce_group(hash_leaf_range(first, last, leaves), depth)
 }
 
 #[derive(Clone, Copy)]
@@ -313,20 +412,17 @@ impl HashTree {
         HashTree::from_leaf_fn(leaf_count, 0, |i| leaves[i as usize])
     }
 
-    pub fn from_leaf_fn(leaf_count: u64, base: usize, leaf_hash: impl Fn(u64) -> Hash + Sync) -> HashTree {
+    pub fn from_leaf_fn(leaf_count: u64, base: usize, leaves: impl LeafHashes + Sync) -> HashTree {
         let base = base.min(tree_depth(leaf_count));
         let groups = level_len(leaf_count, base);
         let first: Vec<Hash> = (0..groups)
             .into_par_iter()
-            .map(|g| subtree_root(leaf_count, base, g, &leaf_hash))
+            .map(|g| subtree_root(leaf_count, base, g, &leaves))
             .collect();
         let mut levels = vec![first];
         while levels.last().unwrap().len() > 1 {
             let below = levels.last().unwrap();
-            let above: Vec<Hash> = below
-                .par_chunks(2)
-                .map(|pair| hash_node(&pair[0], if pair.len() == 2 { &pair[1] } else { &pair[0] }))
-                .collect();
+            let above: Vec<Hash> = below.par_chunks(4096).flat_map_iter(hash_parents).collect();
             levels.push(above);
         }
         HashTree { base, leaf_count, levels }
@@ -348,11 +444,11 @@ impl HashTree {
         self.levels[depth - self.base][index as usize]
     }
 
-    pub fn node_rebuilding(&self, depth: usize, index: u64, leaf_hash: &(impl Fn(u64) -> Hash + ?Sized)) -> Hash {
+    pub fn node_rebuilding(&self, depth: usize, index: u64, leaves: &(impl LeafHashes + ?Sized)) -> Hash {
         if depth >= self.base {
             self.node(depth, index)
         } else {
-            subtree_root(self.leaf_count, depth, index, leaf_hash)
+            subtree_root(self.leaf_count, depth, index, leaves)
         }
     }
 }
@@ -391,7 +487,7 @@ pub fn build_arena_tree(arena: &Arena) -> HashTree {
 }
 
 pub fn build_arena_tree_pruned(arena: &Arena, base: usize) -> HashTree {
-    HashTree::from_leaf_fn(arena_leaf_count(arena), base, |i| hash_leaf(i, leaf_blocks(arena, i)))
+    HashTree::from_leaf_fn(arena_leaf_count(arena), base, ArenaLeaves(arena))
 }
 
 pub struct Overlay {
@@ -410,7 +506,7 @@ impl HashTree {
         find_in_overlay(&overlay.levels[level], index).unwrap_or(self.levels[level][index as usize])
     }
 
-    pub fn compute_overlay(&self, dirty_leaves: Vec<u64>, leaf_hash: impl Fn(u64) -> Hash + Sync) -> Overlay {
+    pub fn compute_overlay(&self, dirty_leaves: Vec<u64>, leaves: impl LeafHashes + Sync) -> Overlay {
         let mut groups: Vec<u64> = dirty_leaves.into_iter().map(|leaf| leaf >> self.base).collect();
         groups.sort_unstable();
         groups.dedup();
@@ -418,7 +514,7 @@ impl HashTree {
         levels.push(
             groups
                 .par_iter()
-                .map(|&g| (g, subtree_root(self.leaf_count, self.base, g, &leaf_hash)))
+                .map(|&g| (g, subtree_root(self.leaf_count, self.base, g, &leaves)))
                 .collect(),
         );
         for level in 1..self.levels.len() {
@@ -441,14 +537,15 @@ impl HashTree {
                             stored[index as usize]
                         }
                     };
-                    chunk
+                    let pairs: Vec<(Hash, Hash)> = chunk
                         .iter()
                         .map(|&p| {
                             let left = take(2 * p);
                             let right = if 2 * p + 1 < below_len { take(2 * p + 1) } else { left };
-                            (p, hash_node(&left, &right))
+                            (left, right)
                         })
-                        .collect::<Vec<_>>()
+                        .collect();
+                    chunk.iter().copied().zip(hash_pairs(&pairs)).collect::<Vec<_>>()
                 })
                 .collect();
             levels.push(computed);
@@ -456,11 +553,11 @@ impl HashTree {
         Overlay { levels }
     }
 
-    pub fn node_after_overlay(&self, overlay: &Overlay, depth: usize, index: u64, leaf_hash: &(impl Fn(u64) -> Hash + ?Sized)) -> Hash {
+    pub fn node_after_overlay(&self, overlay: &Overlay, depth: usize, index: u64, leaves: &(impl LeafHashes + ?Sized)) -> Hash {
         if depth >= self.base {
             self.stored_with_overlay(overlay, depth - self.base, index)
         } else {
-            subtree_root(self.leaf_count, depth, index, leaf_hash)
+            subtree_root(self.leaf_count, depth, index, leaves)
         }
     }
 
@@ -484,3 +581,68 @@ impl Overlay {
 }
 
 pub const LEAF_BYTES: usize = LEAF_BLOCKS * BLOCK_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_leaf(seed: u64) -> Vec<Block> {
+        (0..LEAF_BLOCKS as u64)
+            .map(|b| {
+                let mut block = [0u8; BLOCK_BYTES];
+                blake3::Hasher::new().update(&(seed * 8 + b).to_le_bytes()).finalize_xof().fill(&mut block);
+                block
+            })
+            .collect()
+    }
+
+    fn naive_root(mut level: Vec<Hash>) -> Hash {
+        while level.len() > 1 {
+            level = level.chunks(2).map(|pair| hash_node(&pair[0], pair.last().unwrap())).collect();
+        }
+        level[0]
+    }
+
+    #[test]
+    fn batched_hashes_match_single_hashes() -> () {
+        let zero = vec![[0u8; BLOCK_BYTES]; LEAF_BLOCKS];
+        let mut one_bit = zero.clone();
+        one_bit[3][63] = 1;
+        let leaves = [sample_leaf(1), zero, one_bit, sample_leaf(2)];
+        for indices in [[0u64, 1, u32::MAX as u64, u64::MAX], [1 << 56, 7, 0, 1 << 32]] {
+            let mut batch = [[0u8; 32]; 4];
+            hash_leaves_x4(indices, std::array::from_fn(|k| &leaves[k][..]), &mut batch);
+            for k in 0..4 {
+                assert_eq!(batch[k], hash_leaf(indices[k], &leaves[k]));
+            }
+        }
+        let hashes: Vec<Hash> = (0..8u64).map(|i| *blake3::hash(&i.to_le_bytes()).as_bytes()).collect();
+        let mut nodes = [[0u8; 32]; 4];
+        hash_nodes_x4(std::array::from_fn(|k| &hashes[k]), std::array::from_fn(|k| &hashes[7 - k]), &mut nodes);
+        for k in 0..4 {
+            assert_eq!(nodes[k], hash_node(&hashes[k], &hashes[7 - k]));
+        }
+    }
+
+    #[test]
+    fn batched_tree_building_matches_pairwise_reduction() -> () {
+        for leaf_count in [1u64, 2, 3, 4, 5, 7, 9, 16, 17, 31, 33, 70] {
+            let mut arena = Arena::zeroed(leaf_count * LEAF_BLOCKS as u64);
+            let dirty: Vec<u64> = (0..leaf_count).filter(|l| l % 3 != 1).collect();
+            for &leaf in dirty.iter().filter(|l| *l % 5 != 3) {
+                for (b, block) in sample_leaf(leaf).into_iter().enumerate() {
+                    arena.set_block(leaf * LEAF_BLOCKS as u64 + b as u64, block);
+                }
+            }
+            let leaves: Vec<Hash> = (0..leaf_count).map(|i| hash_leaf(i, leaf_blocks(&arena, i))).collect();
+            let expected = naive_root(leaves.clone());
+            for base in 0..7 {
+                let tree = build_arena_tree_pruned(&arena, base);
+                assert_eq!(tree.root(), expected);
+                let empty = build_empty_arena_tree(leaf_count, base);
+                let overlay = empty.compute_overlay(dirty.clone(), ArenaLeaves(&arena));
+                assert_eq!(empty.overlay_root(&overlay), expected);
+            }
+        }
+    }
+}

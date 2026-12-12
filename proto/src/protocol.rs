@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::merkle::{multiproof_reaches_root, window_roots};
 use crate::merkle::{
-    BlockWindow, HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, WindowProof, build_arena_tree_pruned, build_empty_arena_tree,
-    collect_multiproof, collect_window_proof, hash_leaf, leaf_blocks,
+    ArenaLeaves, BlockWindow, HashTree, Hash, LEAF_BLOCKS, LEAF_BYTES, Overlay, WindowProof, build_arena_tree_pruned,
+    build_empty_arena_tree, collect_multiproof, collect_window_proof, hash_leaf, leaf_blocks,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
@@ -259,8 +259,7 @@ impl Client {
         let dirty: Vec<u64> = (0..self.plan.steps)
             .map(|j| self.plan.kind.write_position(j, block_count) / LEAF_BLOCKS as u64)
             .collect();
-        let arena = &self.arena;
-        let overlay = self.tree.compute_overlay(dirty, |i| hash_leaf(i, leaf_blocks(arena, i)));
+        let overlay = self.tree.compute_overlay(dirty, ArenaLeaves(&self.arena));
         let commitment = Commitment {
             final_state: self.state,
             arena_root: self.tree.overlay_root(&overlay),
