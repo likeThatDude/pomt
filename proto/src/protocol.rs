@@ -499,6 +499,10 @@ impl ServerSession {
         let Some(plan) = self.plan.filter(|_| !self.failed) else {
             return Checks { steps: Vec::new() };
         };
+        if self.pending.is_some() || self.round_checks.is_some() {
+            self.failed = true;
+            return Checks { steps: Vec::new() };
+        }
         self.pending = Some(commitment);
         let steps = plan.steps as u64;
         let checks = Checks {
@@ -595,9 +599,10 @@ impl ServerSession {
     }
 
     fn verify_round(&mut self, answer: &Answer) -> Result<(), String> {
-        let commitment = self.pending.take().ok_or("no commitment")?;
-        let checks = self.round_checks.take().ok_or("no checks")?;
-        let plan = self.plan.take().ok_or("no round plan")?;
+        let (plan, pending, round_checks) = (self.plan.take(), self.pending.take(), self.round_checks.take());
+        let commitment = pending.ok_or("no commitment")?;
+        let checks = round_checks.ok_or("no checks")?;
+        let plan = plan.ok_or("no round plan")?;
         if answer.steps.len() != checks.steps.len() {
             return Err("answer does not match checks".to_string());
         }

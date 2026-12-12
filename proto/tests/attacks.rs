@@ -705,6 +705,39 @@ fn round_plan_cannot_be_replayed_without_begin_round() -> () {
 }
 
 #[test]
+fn repeated_commitment_cannot_redraw_checks() -> () {
+    for answered in 0..2 {
+        let (mut client, mut server) = start_session();
+        let challenge = challenge_for(0);
+        let plan = server.begin_round(&challenge).unwrap();
+        client.run_round(&plan, &challenge);
+        let commitment = client.commit();
+        let first = server.accept_commitment(commitment, 16);
+        let second = server.accept_commitment(commitment, 16);
+        let answer = client.answer(if answered == 0 { &first } else { &second });
+        assert!(server.verify(&answer).is_err(), "set {answered}");
+        assert!(server.begin_round(&challenge_for(1)).is_err(), "set {answered}");
+    }
+}
+
+#[test]
+fn verify_without_commitment_consumes_the_round() -> () {
+    let (mut client, mut server) = start_session();
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    let mut twin = Client::new(&server.seed(), BLOCKS);
+    for c in [&mut client, &mut twin] {
+        c.run_round(&plan, &challenge);
+    }
+    let commitment = client.commit();
+    twin.commit();
+    let early = twin.answer(&Checks { steps: vec![0, 1] });
+    assert!(server.verify(&early).is_err());
+    let checks = server.accept_commitment(commitment, 16);
+    assert!(server.verify(&client.answer(&checks)).is_err());
+}
+
+#[test]
 fn honest_client_passes_for_many_arena_and_window_sizes() -> () {
     let cases = [
         (3000u64, 3000u32, 3000u32, 6u32),
