@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Замер заполнения</title>
+<style>body{font-family:-apple-system,system-ui,sans-serif;margin:16px}button{font-size:18px;padding:10px 18px}pre{font-size:12px;background:#f4f4f4;padding:8px;white-space:pre-wrap}</style></head>
+<body>
+<h3>Замер заполнения</h3>
+<p>Не блокируйте экран. Займёт около минуты, отчёт уйдёт на сервер сам.</p>
+<button id="start">Запустить</button>
+<pre id="out"></pre>
+<script type="module">
+const out = document.getElementById("out");
+const lines = [];
+const log = (line) => { lines.push(line); out.textContent = lines.join("\n"); };
+const pause = () => new Promise(r => setTimeout(r, 30));
+document.getElementById("start").onclick = async () => {
+  document.getElementById("start").disabled = true;
+  lines.length = 0;
+  log(navigator.userAgent);
+  try {
+    const bytes = await (await fetch("./proto.wasm")).arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, { env: { host_now_ms: () => performance.now() } });
+    const api = instance.exports;
+    const logBlocks = 22;
+    let t0 = performance.now();
+    api.pow_fill(logBlocks);
+    log(`массив 256 МБ подготовлен за ${((performance.now() - t0) / 1000).toFixed(2)} с`);
+    const steps = 262144;
+    const cases = [
+      ["без чтений (только перемешивание)", 0, 0],
+      ["8 чтений из 64 КБ (в кэше)", 8, 1024],
+      ["1 чтение по всему массиву", 1, 0],
+      ["2 чтения по всему массиву", 2, 0],
+      ["4 чтения по всему массиву", 4, 0],
+      ["8 чтений по всему массиву", 8, 0],
+      ["8 чтений из 4 МБ", 8, 65536],
+      ["8 чтений из 32 МБ", 8, 524288],
+    ];
+    for (const [name, refs, span] of cases) {
+      await pause();
+      api.pow_sweep_bench(steps / 8, refs, span);
+      const runs = [];
+      for (let rep = 0; rep < 3; rep++) {
+        t0 = performance.now();
+        api.pow_sweep_bench(steps, refs, span);
+        runs.push((performance.now() - t0) * 1e6 / steps);
+        await pause();
+      }
+      runs.sort((a, b) => a - b);
+      log(`${name.padEnd(36)} ${runs[1].toFixed(0)} нс/шаг (мин ${runs[0].toFixed(0)}, макс ${runs[2].toFixed(0)})`);
+    }
+    api.pow_free();
+    log("ГОТОВО");
+  } catch (e) {
+    log("ОШИБКА " + e);
+  }
+  const r = await fetch("/report", { method: "POST", body: ["ЗАМЕР ЗАПОЛНЕНИЯ", ...lines].join("\n") }).catch(() => null);
+  log(r && r.ok ? "отчёт отправлен на сервер" : "отчёт не отправлен");
+  document.getElementById("start").disabled = false;
+};
+</script>
+</body>
+</html>
