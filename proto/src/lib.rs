@@ -13,9 +13,13 @@ pub enum Mix {
     ChaseOnly,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct CacheLineBlock(Block);
+
 #[derive(Clone)]
 pub struct Arena {
-    blocks: Vec<Block>,
+    blocks: Vec<CacheLineBlock>,
     count: u64,
 }
 
@@ -29,7 +33,7 @@ impl Arena {
     }
 
     pub fn block(&self, index: u64) -> &Block {
-        &self.blocks[index as usize]
+        &self.blocks[index as usize].0
     }
 
     pub fn bytes(&self) -> usize {
@@ -41,11 +45,11 @@ impl Arena {
     }
 
     pub fn blocks(&self) -> &[Block] {
-        &self.blocks
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const Block, self.blocks.len()) }
     }
 
     pub fn set_block(&mut self, index: u64, value: Block) {
-        self.blocks[index as usize] = value;
+        self.blocks[index as usize].0 = value;
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -90,7 +94,7 @@ fn hash_to_block(key: &Seed, parts: &[&[u8]]) -> Block {
 impl Arena {
     pub fn zeroed(block_count: u64) -> Arena {
         Arena {
-            blocks: vec![[0u8; BLOCK_BYTES]; block_count as usize],
+            blocks: vec![CacheLineBlock([0u8; BLOCK_BYTES]); block_count as usize],
             count: block_count,
         }
     }
@@ -112,13 +116,13 @@ pub fn fill_first_block(seed: &Seed) -> Block {
 
 pub fn fill_arena(seed: &Seed, log_blocks: u32) -> Arena {
     let count = 1usize << log_blocks;
-    let mut blocks: Vec<Block> = Vec::with_capacity(count);
-    blocks.push(fill_first_block(seed));
-    blocks.push(fill_block(seed, 1, &blocks[0], &blocks[0]));
+    let mut blocks: Vec<CacheLineBlock> = Vec::with_capacity(count);
+    blocks.push(CacheLineBlock(fill_first_block(seed)));
+    blocks.push(CacheLineBlock(fill_block(seed, 1, &blocks[0].0, &blocks[0].0)));
     for i in 2..count {
-        let reference = fill_reference(i as u64, &blocks[i - 2]) as usize;
-        let block = fill_block(seed, i as u64, &blocks[i - 1], &blocks[reference]);
-        blocks.push(block);
+        let reference = fill_reference(i as u64, &blocks[i - 2].0) as usize;
+        let block = fill_block(seed, i as u64, &blocks[i - 1].0, &blocks[reference].0);
+        blocks.push(CacheLineBlock(block));
     }
     Arena {
         blocks,
@@ -425,12 +429,12 @@ pub fn run_steps_with_write(
     for _ in 0..steps {
         for _ in 0..reads {
             let addr = address_from(&state, 0, block_count);
-            let block = arena.blocks[addr as usize];
+            let block = arena.blocks[addr as usize].0;
             mix_read(&mut state, &block, mix);
         }
         let w = address_from(&state, 1, block_count) as usize;
-        let old = arena.blocks[w];
-        arena.blocks[w] = write_block(&mut state, &old, mix, write_mix);
+        let old = arena.blocks[w].0;
+        arena.blocks[w].0 = write_block(&mut state, &old, mix, write_mix);
     }
     state
 }
@@ -440,14 +444,14 @@ pub fn run_steps_interleaved(arenas: &mut [Arena], states: &mut [State], steps: 
         for _ in 0..reads {
             for (arena, state) in arenas.iter().zip(states.iter_mut()) {
                 let addr = address_from(state, 0, arena.count);
-                let block = arena.blocks[addr as usize];
+                let block = arena.blocks[addr as usize].0;
                 mix_light(state, &block);
             }
         }
         for (arena, state) in arenas.iter_mut().zip(states.iter_mut()) {
             let w = address_from(state, 1, arena.count) as usize;
-            let old = arena.blocks[w];
-            arena.blocks[w] = write_light(state, &old);
+            let old = arena.blocks[w].0;
+            arena.blocks[w].0 = write_light(state, &old);
         }
     }
 }
