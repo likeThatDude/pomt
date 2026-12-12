@@ -282,7 +282,21 @@ document.getElementById("start").onclick = () => {
       } else if (!rounds) {
         statusDetail.textContent = m.text;
       }
+    } else if (m.type === "closed") {
+      write(`соединение закрыто: код ${m.code}${m.reason ? ", " + m.reason : ""}`);
+      if (!finished) setStatus("bad", "✕", "Соединение закрыто сервером без итога", `код ${m.code}`);
+      finish();
     }
+  };
+  worker.onerror = (e) => {
+    write(`ОШИБКА: сбой worker: ${e.message}`);
+    if (!finished) setStatus("bad", "✕", "Ошибка", "сбой worker: " + e.message);
+    finish();
+  };
+  worker.onmessageerror = () => {
+    write("ОШИБКА: сообщение worker не прочитано");
+    if (!finished) setStatus("bad", "✕", "Ошибка", "сообщение worker не прочитано");
+    finish();
   };
   const module = document.getElementById("nosimd").checked ? "proto_nosimd.wasm" : "proto.wasm";
   worker.postMessage({ url, module });

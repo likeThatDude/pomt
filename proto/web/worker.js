@@ -22,9 +22,17 @@ async function run(url, module) {
   let round = 0;
   let pending = null;
   ws.onopen = () => post("status", { text: "подключено" });
-  ws.onclose = () => post("closed", {});
-  ws.onerror = () => post("error", { text: "ошибка WebSocket" });
+  ws.onclose = (event) => post("closed", { code: event.code, reason: event.reason });
+  ws.onerror = () => post("error", { text: "ошибка WebSocket: соединение с сервером не установлено или прервано" });
   ws.onmessage = (event) => {
+    try {
+      handle(event);
+    } catch (e) {
+      post("error", { text: "сбой обработки сообщения: " + String(e) });
+      ws.close();
+    }
+  };
+  const handle = (event) => {
     const data = new Uint8Array(event.data);
     const tag = data[0];
     if (tag === 2) {
