@@ -538,8 +538,11 @@ fn run_wire_round(client: &mut Client, server: &mut ServerSession, challenge: &S
     let plan = server.begin_round(challenge)?;
     client.run_round(&plan, challenge);
     let checks = server.accept_commitment(client.commit(), 16);
-    match decode_client(&encode_client(&ClientMessage::Answer(client.answer(&checks))))? {
-        ClientMessage::Answer(answer) => server.verify(&answer),
+    match decode_client(&encode_client(&ClientMessage::Answer {
+        round: 0,
+        answer: client.answer(&checks),
+    }))? {
+        ClientMessage::Answer { answer, .. } => server.verify(&answer),
         _ => Err("decoded a different message".to_string()),
     }
 }

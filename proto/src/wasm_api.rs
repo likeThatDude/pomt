@@ -49,13 +49,9 @@ pub extern "C" fn pow_last_commit_ms() -> f64 {
     DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_commit_ms)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pow_handle() -> i32 {
-    let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
-    let mut guard = DRIVER.lock().unwrap();
-    let driver = guard.get_or_insert_with(|| ClientDriver::with_clock(browser_now_ms));
+fn deliver(outcome: Result<DriverOutcome, String>, driver: &mut Option<ClientDriver>) -> i32 {
     let mut outbox = OUTBOX.lock().unwrap();
-    match driver.handle_server_bytes(&inbox) {
+    match outcome {
         Ok(DriverOutcome::Idle) => {
             outbox.clear();
             0
@@ -64,9 +60,13 @@ pub extern "C" fn pow_handle() -> i32 {
             *outbox = bytes;
             1
         }
+        Ok(DriverOutcome::ReplyThenContinue(bytes)) => {
+            *outbox = bytes;
+            4
+        }
         Ok(DriverOutcome::Finished { accepted, detail }) => {
             *outbox = detail.into_bytes();
-            *guard = None;
+            *driver = None;
             if accepted { 2 } else { 3 }
         }
         Err(error) => {
@@ -74,6 +74,24 @@ pub extern "C" fn pow_handle() -> i32 {
             -1
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_handle() -> i32 {
+    let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
+    let mut guard = DRIVER.lock().unwrap();
+    let outcome = guard.get_or_insert_with(|| ClientDriver::with_clock(browser_now_ms)).handle_server_bytes(&inbox);
+    deliver(outcome, &mut guard)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_continue() -> i32 {
+    let mut guard = DRIVER.lock().unwrap();
+    let outcome = match guard.as_mut() {
+        Some(driver) => driver.continue_round(),
+        None => Ok(DriverOutcome::Idle),
+    };
+    deliver(outcome, &mut guard)
 }
 
 static BENCH_ARENA: Mutex<Option<crate::Arena>> = Mutex::new(None);

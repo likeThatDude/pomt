@@ -12,7 +12,7 @@ Status: **research prototype**. Not audited. Do not use in production yet.
 1. **Fill.** The server sends a random seed. The client fills an array (64–512 MB) in two passes;
    every pass is a protocol round checked by the server, so the array cannot be precomputed.
 2. **Hold.** The server keeps sending fresh challenges. Each round the client performs
-   400k steps; every step makes 8 dependent random reads across the whole array and rewrites
+   100k steps; every step makes 8 dependent random reads across the whole array and rewrites
    one block in a sliding write window. Answering in time is only possible with the whole array in RAM.
 3. **Verify.** After each round the client commits to the new array root. The server then picks
    random steps to check and verifies a deterministic proof that nothing outside the write window changed.

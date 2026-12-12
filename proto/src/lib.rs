@@ -474,6 +474,8 @@ mod blake3x4;
 pub mod driver;
 pub mod merkle;
 pub mod parallel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pipeline;
 pub mod protocol;
 pub mod wire;
 

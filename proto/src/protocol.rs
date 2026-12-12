@@ -487,6 +487,10 @@ impl ServerSession {
         }
     }
 
+    pub fn next_plan(&self) -> RoundPlan {
+        self.plan_for_round(self.rounds_started)
+    }
+
     pub fn begin_round(&mut self, challenge: &Seed) -> Result<RoundPlan, String> {
         if self.failed {
             return Err("session failed".to_string());
