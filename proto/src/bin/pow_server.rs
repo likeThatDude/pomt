@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use proto::StepKind;
 use proto::protocol::{ServerSession, SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, ServerMessage, decode_client, encode_server};
+use tokio::sync::Semaphore;
 use tower_http::services::ServeDir;
 
 struct Config {
@@ -33,6 +34,7 @@ struct Config {
     fill_chunks: u64,
     client_sizes_mb: Vec<u64>,
     web_dir: String,
+    test_mode: bool,
 }
 
 struct App {
@@ -46,6 +48,15 @@ fn env_number(name: &str, default: u64) -> u64 {
 }
 
 fn load_config() -> Config {
+    let test_mode = std::env::var("TEST_MODE").is_ok_and(|v| v == "1");
+    if !test_mode {
+        for name in ["TEST_CLIENT_SIZES_MB", "REPORT_DIR"] {
+            if std::env::var_os(name).is_some() {
+                eprintln!("{name} is set but TEST_MODE=1 is not; refusing to start");
+                std::process::exit(2);
+            }
+        }
+    }
     let megabytes = env_number("ARENA_MB", 256);
     let block_count = megabytes * 1024 * 1024 / 64;
     let chunks = env_number("FILL_CHUNKS", 16);
@@ -75,6 +86,7 @@ fn load_config() -> Config {
             .filter_map(|v| v.trim().parse().ok())
             .collect(),
         web_dir: std::env::var("WEB_DIR").unwrap_or_else(|_| "web".to_string()),
+        test_mode,
     }
 }
 
@@ -260,6 +272,10 @@ async fn serve_tls(bind: SocketAddr, router: Router) {
 #[tokio::main]
 async fn main() {
     let config = load_config();
+    if config.test_mode {
+        println!("WARNING: TEST_MODE=1, test-only features are on; never run this way in production");
+        println!("WARNING: client-chosen arena sizes (MB): {:?}", config.client_sizes_mb);
+    }
     let mut sizes: Vec<u64> = config.client_sizes_mb.iter().map(|mb| mb * 1024 * 1024 / 64).collect();
     sizes.push(config.block_count);
     tokio::task::spawn_blocking(move || sizes.into_iter().for_each(|b| { zero_arena_root(b); })).await.unwrap();
@@ -274,19 +290,30 @@ async fn main() {
     );
     let bind = config.bind;
     let web_dir = config.web_dir.clone();
+    let test_mode = config.test_mode;
     let app = Arc::new(App {
         config,
         active: AtomicUsize::new(0),
         next_id: AtomicU64::new(1),
     });
     let mut router = Router::new().route("/ws", get(upgrade));
-    if let Ok(dir) = std::env::var("REPORT_DIR") {
+    if let (true, Ok(dir)) = (test_mode, std::env::var("REPORT_DIR")) {
         std::fs::create_dir_all(&dir).expect("cannot create REPORT_DIR");
-        println!("test reports are saved to {dir}");
+        let max_files = env_number("REPORT_MAX_FILES", 2000);
+        let max_bytes = env_number("REPORT_MAX_BYTES", 100 * 1024 * 1024);
+        println!("WARNING: test reports are saved to {dir} (at most {max_files} files, {max_bytes} bytes)");
         let reports = Router::new()
             .route("/report", post(save_report))
             .layer(DefaultBodyLimit::max(MAX_REPORT_BYTES))
-            .with_state(Arc::new(ReportDir { dir, next: AtomicU64::new(1) }));
+            .with_state(Arc::new(ReportDir {
+                dir,
+                next: AtomicU64::new(1),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                max_files,
+                max_bytes,
+                writers: Semaphore::new(MAX_REPORT_WRITERS),
+            }));
         router = router.merge(reports);
     }
     let router = router
@@ -301,13 +328,36 @@ async fn main() {
 }
 
 const MAX_REPORT_BYTES: usize = 256 * 1024;
+const MAX_REPORT_WRITERS: usize = 4;
 
 struct ReportDir {
     dir: String,
     next: AtomicU64,
+    files: AtomicU64,
+    bytes: AtomicU64,
+    max_files: u64,
+    max_bytes: u64,
+    writers: Semaphore,
+}
+
+fn reserve(counter: &AtomicU64, amount: u64, limit: u64) -> bool {
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(amount).filter(|total| *total <= limit))
+        .is_ok()
 }
 
 async fn save_report(State(reports): State<Arc<ReportDir>>, body: String) -> StatusCode {
+    let Ok(_writer) = reports.writers.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let size = body.len() as u64;
+    if !reserve(&reports.files, 1, reports.max_files) {
+        return StatusCode::INSUFFICIENT_STORAGE;
+    }
+    if !reserve(&reports.bytes, size, reports.max_bytes) {
+        reports.files.fetch_sub(1, Ordering::SeqCst);
+        return StatusCode::INSUFFICIENT_STORAGE;
+    }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let number = reports.next.fetch_add(1, Ordering::Relaxed);
     let path = format!("{}/{stamp}-{number}.txt", reports.dir);
@@ -316,6 +366,10 @@ async fn save_report(State(reports): State<Arc<ReportDir>>, body: String) -> Sta
             println!("test report saved: {path}");
             StatusCode::NO_CONTENT
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        Err(_) => {
+            reports.files.fetch_sub(1, Ordering::SeqCst);
+            reports.bytes.fetch_sub(size, Ordering::SeqCst);
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }
