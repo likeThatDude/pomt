@@ -9,6 +9,3 @@ memory x time. Original design and implementation by likeThatDude.
 If you use, redistribute or build upon this work (including reimplementations
 of the PoMT construction), please keep this notice and credit the original
 author by linking to the repository above. Citation details: CITATION.cff.
-
-This product builds on ideas from prior work on memory-hard functions and
-proofs of sequential memory execution (PoSME); see docs/research/ for references.
