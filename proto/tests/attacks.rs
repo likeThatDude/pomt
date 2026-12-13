@@ -150,7 +150,7 @@ impl Attacker {
             )
             .unwrap();
             let mut new = written.new;
-            if let Some((step, line)) = self.forge_line.filter(|f| f.0 == j && f.1 < written.len) {
+            if let Some((_, line)) = self.forge_line.filter(|f| f.0 == j && f.1 < written.len) {
                 new[line] = [0x5A; 64];
                 state = plan.kind.state_after(&new[..written.len]).unwrap();
             }
