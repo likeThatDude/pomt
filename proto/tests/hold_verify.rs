@@ -44,8 +44,6 @@ enum Reads {
 
 struct Trace {
     plan: RoundPlan,
-    first_mini: u64,
-    start_state: State,
     old: Vec<Block>,
     new: Vec<Block>,
     final_state: State,
@@ -69,8 +67,6 @@ impl Sim {
         if position == 0 {
             self.trace = Some(Trace {
                 plan: p.macro_plan(mini / per),
-                first_mini: mini,
-                start_state: self.state,
                 old: self.arena.clone(),
                 new: Vec::new(),
                 final_state: [0; 64],
