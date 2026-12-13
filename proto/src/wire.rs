@@ -2,7 +2,7 @@ use crate::merkle::{Hash, WindowProof};
 use crate::protocol::{Answer, Checks, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide};
 use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, Seed, State, StepKind};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const LEGACY_VERSION: u32 = 1;
 const MAX_CHECKS: usize = 256;
@@ -257,7 +257,7 @@ fn write_hashes(w: &mut Writer, hashes: &[Hash]) {
 
 fn read_hashes(r: &mut Reader, max: usize) -> WireResult<Vec<Hash>> {
     let n = r.len(max)?;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min((r.data.len() - r.pos) / 32));
     for _ in 0..n {
         out.push(r.array::<32>()?);
     }
@@ -287,6 +287,7 @@ fn write_answer(w: &mut Writer, a: &Answer) {
     write_hashes(w, &a.window.new_rewritten);
     write_edges(w, &a.window.old_edges);
     write_edges(w, &a.window.new_edges);
+    write_hashes(w, &a.window.minis);
     write_hashes(w, &a.proofs.old_arena);
     write_hashes(w, &a.proofs.new_arena);
 }
@@ -320,6 +321,7 @@ fn read_answer(r: &mut Reader) -> WireResult<Answer> {
         new_rewritten: read_hashes(r, MAX_WINDOW_HASHES)?,
         old_edges: read_edges(r)?,
         new_edges: read_edges(r)?,
+        minis: read_hashes(r, MAX_WINDOW_HASHES)?,
     };
     let proofs = TreeProofs {
         old_arena: read_hashes(r, MAX_PROOF_HASHES)?,

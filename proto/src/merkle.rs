@@ -318,6 +318,32 @@ pub struct WindowProof {
     pub new_rewritten: Vec<Hash>,
     pub old_edges: Vec<Vec<Block>>,
     pub new_edges: Vec<Vec<Block>>,
+    /// Hold only: roots of the mini-round subtrees of the new window, in mini-round order. Each one is bound by
+    /// the mini-round tag, so every block of a mini-round is fixed when its tag arrives.
+    pub minis: Vec<Hash>,
+}
+
+/// Nodes the window proof gives as "rewritten", in proof order; None if the window has edge leaves.
+pub fn window_rewritten_nodes(window: &BlockWindow) -> Option<Vec<(usize, u64)>> {
+    let mut out = Vec::new();
+    let mut edges = false;
+    visit_window_cover(window, tree_depth(window.leaf_count()), 0, &mut |role, depth, index| match role {
+        WindowNode::Rewritten => out.push((depth, index)),
+        WindowNode::Untouched => {}
+        _ => edges = true,
+    });
+    (!edges).then_some(out)
+}
+
+/// Node `passes` levels above `level`, combined the way the arena tree does (last node duplicated when odd).
+pub fn combine_level(mut level: Vec<Hash>, passes: usize) -> Option<Hash> {
+    if level.is_empty() || level.len() > 1usize.checked_shl(passes as u32)? {
+        return None;
+    }
+    for _ in 0..passes {
+        level = hash_parents(&level);
+    }
+    Some(level[0])
 }
 
 pub fn collect_window_proof(

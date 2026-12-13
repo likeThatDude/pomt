@@ -94,7 +94,7 @@ fn transcript(block_count: u64, plans: &[RoundPlan], policy: Policy) -> (Vec<Vec
         let answer = client.answer(&Checks { steps: vec![0, 1, last / 3, last / 2, last] });
         out.push(encode_client(&ClientMessage::Answer { round: r as u32, answer }));
     }
-    let params = HoldParams { block_count, reads: 8, macro_steps: 2000, mini_steps: 400 };
+    let params = HoldParams { block_count, reads: 8, macro_steps: 2048, mini_steps: 512 };
     let mut hold = HoldClient::from_fill(client, &seed, params).unwrap();
     let per = params.minis_per_macro();
     for mini in 0..per * 7 {
@@ -108,7 +108,7 @@ fn transcript(block_count: u64, plans: &[RoundPlan], policy: Policy) -> (Vec<Vec
             assert!(matches!(policy, Policy::None | Policy::Sync | Policy::WrongEpoch | Policy::Twice | Policy::Every(_)) || !hold.hashes_pending());
             let (index, commitment) = hold.commit().unwrap();
             out.push(encode_client(&ClientMessage::MacroCommit { index: index as u32, commitment }));
-            let answer = hold.answer(index, &[0, 1, 399, 400, 1234, 1999]).unwrap();
+            let answer = hold.answer(index, &[0, 1, 511, 512, 1234, 2047]).unwrap();
             out.push(encode_client(&ClientMessage::MacroAnswer { index: index as u32, answer }));
         }
     }
@@ -129,7 +129,7 @@ fn plans(block_count: u64) -> Vec<RoundPlan> {
 
 #[test]
 fn threaded_hashing_is_bit_exact_with_the_single_thread_path() {
-    for block_count in [1u64 << 14, (1 << 14) + 4 * 37] {
+    for block_count in [1u64 << 14, (1 << 14) + 512 * 3] {
         let plans = plans(block_count);
         let (reference, _) = transcript(block_count, &plans, Policy::Sync);
         for policy in [Policy::All, Policy::None, Policy::Every(3), Policy::WrongEpoch, Policy::Twice, Policy::Corrupt] {
@@ -234,8 +234,8 @@ fn pipeline_config() -> PipelineConfig {
         fill_round_ms: None,
         hold: HoldConfig {
             reads: 8,
-            macro_steps: 1000,
-            mini_steps: 125,
+            macro_steps: 1024,
+            mini_steps: 128,
             random_checks: 3,
             boundary_checks: 7,
             period_ms: 10.0,

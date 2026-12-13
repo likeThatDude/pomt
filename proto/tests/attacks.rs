@@ -941,3 +941,72 @@ fn previous_node_with_a_partial_or_foreign_opening_is_rejected() -> () {
     step.before = Some(LeafOpening { side: TreeSide::New, ..reads0 });
     assert!(verify_without_panic(&mut server, &answer).is_err());
 }
+
+fn reprove(attacker: &Attacker, mut answer: Answer) -> Answer {
+    let claims = collect_claims(&answer.steps).unwrap();
+    let keys = |m: &BTreeMap<u64, [u8; 32]>| -> BTreeSet<u64> { m.keys().copied().collect() };
+    let old_tree = build_arena_tree(&attacker.arena);
+    let new_tree = build_arena_tree(attacker.published());
+    let leaf_count = BLOCKS / LEAF_BLOCKS as u64;
+    answer.proofs = TreeProofs {
+        old_arena: collect_multiproof(leaf_count, &keys(&claims.old_arena), |d, i| old_tree.node(d, i)),
+        new_arena: collect_multiproof(leaf_count, &keys(&claims.new_arena), |d, i| new_tree.node(d, i)),
+    };
+    answer
+}
+
+fn tweaked_honest_round(commit_unchanged: bool, tweak: impl Fn(&Attacker, &mut Answer, &Checks)) -> Result<(), String> {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..FILL_ROUNDS {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
+    }
+    let challenge = challenge_for(FILL_ROUNDS);
+    let plan = server.begin_round(&challenge)?;
+    let mut commitment = attacker.compute_round(&plan, &challenge);
+    let unchanged = build_arena_tree(&attacker.arena);
+    if commit_unchanged {
+        commitment.arena_root = unchanged.root();
+    }
+    let checks = server.accept_commitment(commitment, 16);
+    let mut answer = attacker.answer(&checks);
+    if commit_unchanged {
+        let a = &attacker.arena;
+        answer.window = collect_window_proof(
+            &write_window(&attacker.plan, BLOCKS),
+            |d, i| unchanged.node(d, i),
+            |d, i| unchanged.node(d, i),
+            |l| leaf_blocks(a, l).to_vec(),
+            |l| leaf_blocks(a, l).to_vec(),
+        );
+    } else {
+        tweak(&attacker, &mut answer, &checks);
+        answer = reprove(&attacker, answer);
+    }
+    server.verify(&answer)
+}
+
+#[test]
+fn fill_writes_opened_but_not_committed_are_rejected() -> () {
+    let r = tweaked_honest_round(true, |_, _, _| {});
+    assert_eq!(r, Err("new openings not in new arena root".to_string()));
+}
+
+#[test]
+fn fill_previous_block_opened_on_the_old_side_is_rejected() -> () {
+    let r = tweaked_honest_round(false, |attacker, answer, checks| {
+        let k = checks.steps.iter().position(|&j| j > 0).unwrap();
+        let leaf = answer.steps[k].before.as_ref().unwrap().leaf;
+        answer.steps[k].before = Some(attacker.opening(TreeSide::Old, leaf));
+    });
+    assert!(r.as_ref().is_err_and(|e| e.contains("bad previous block")), "{r:?}");
+}
+
+#[test]
+fn fill_old_value_opened_on_the_new_side_is_rejected() -> () {
+    let r = tweaked_honest_round(false, |_, answer, checks| {
+        let k = checks.steps.iter().position(|&j| j > 0).unwrap();
+        answer.steps[k].old = answer.steps[k].after.clone();
+    });
+    assert!(r.as_ref().is_err_and(|e| e.contains("bad read or old value")), "{r:?}");
+}

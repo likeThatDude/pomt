@@ -30,6 +30,15 @@ pub fn tag_key(seed: &Seed) -> Seed {
     blake3::derive_key("pomt v3 tag key", seed)
 }
 
+/// Tag of a mini-round: binds the root of the subtree of all leaves the mini-round wrote.
+pub fn tag_of_root(key: &Seed, mini: u64, root: &Hash) -> Hash {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(b"pomt v5 mini root");
+    hasher.update(&mini.to_le_bytes());
+    hasher.update(root);
+    *hasher.finalize().as_bytes()
+}
+
 pub fn tag_of(key: &Seed, mini: u64, block: &Block) -> Hash {
     let mut hasher = blake3::Hasher::new_keyed(key);
     hasher.update(&mini.to_le_bytes());
@@ -48,7 +57,7 @@ pub struct HoldParams {
 impl HoldParams {
     pub fn validate(&self) -> Result<(), String> {
         let leaf = LEAF_BLOCKS as u64;
-        if self.mini_steps == 0 || self.macro_steps % self.mini_steps != 0 {
+        if self.mini_steps == 0 || self.macro_steps < self.mini_steps || self.macro_steps % self.mini_steps != 0 {
             return Err("macro steps must be a positive multiple of mini steps".to_string());
         }
         if self.macro_steps as u64 % leaf != 0 || self.block_count % leaf != 0 {
@@ -57,10 +66,25 @@ impl HoldParams {
         if 2 * self.macro_steps as u64 > self.block_count {
             return Err("two consecutive macro windows must not overlap".to_string());
         }
+        let leaves = self.mini_steps as u64 / leaf;
+        if self.mini_steps as u64 % leaf != 0 || !leaves.is_power_of_two() || self.block_count % self.mini_steps as u64 != 0 {
+            return Err("mini-round must write a whole subtree: 4 x 2^k steps dividing the block count".to_string());
+        }
         if self.reads == 0 || self.reads > crate::MAX_SESSION_READS {
             return Err(format!("session reads must be between 1 and {}", crate::MAX_SESSION_READS));
         }
         Ok(())
+    }
+
+    /// Depth of the subtree written by one mini-round.
+    pub fn mini_depth(&self) -> usize {
+        (self.mini_steps as u64 / LEAF_BLOCKS as u64).trailing_zeros() as usize
+    }
+
+    /// Index (at `mini_depth`) of the subtree written by mini-round `position` of macro-round `index`.
+    pub fn mini_node(&self, index: u64, position: u64) -> u64 {
+        let first = (self.macro_plan(index).kind.window_start() + position * self.mini_steps as u64) % self.block_count;
+        first / self.mini_steps as u64
     }
 
     pub fn minis_per_macro(&self) -> u64 {
@@ -85,6 +109,7 @@ struct MacroWork {
     start_state: State,
     challenges: Vec<Seed>,
     keys: Vec<u64>,
+    mini_roots: Vec<Hash>,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
     feed: Option<crate::feed::HashFeed>,
@@ -182,6 +207,7 @@ impl HoldClient {
                 start_state: self.state,
                 challenges: Vec::with_capacity(per as usize),
                 keys: Vec::with_capacity(per as usize),
+                mini_roots: Vec::with_capacity(per as usize),
                 old_blocks: Vec::with_capacity(params.macro_steps as usize),
                 overlay: None,
                 feed: self
@@ -222,8 +248,10 @@ impl HoldClient {
         if let Some(feed) = work.feed.as_mut() {
             feed.pump(work.old_blocks.len() as u64, self.arena.as_bytes());
         }
-        let last = work.plan.kind.write_position(first + params.mini_steps - 1, block_count);
-        let tag = tag_of(&self.tag_key, mini, self.arena.block(last));
+        let node = params.mini_node(work.index, position);
+        let root = crate::merkle::subtree_root(self.tree.leaf_count(), params.mini_depth(), node, &ArenaLeaves(&self.arena));
+        work.mini_roots.push(root);
+        let tag = tag_of_root(&self.tag_key, mini, &root);
         self.next_mini += 1;
         Ok((mini, tag))
     }
@@ -346,7 +374,8 @@ impl HoldClient {
             old_arena: collect_multiproof(leaves, &claims.old_arena.keys().copied().collect::<BTreeSet<u64>>(), old_node),
             new_arena: collect_multiproof(leaves, &claims.new_arena.keys().copied().collect::<BTreeSet<u64>>(), new_node),
         };
-        let window = collect_window_proof(&write_window(&committed.plan, block_count), old_node, new_node, before_leaf, after_leaf);
+        let mut window = collect_window_proof(&write_window(&committed.plan, block_count), old_node, new_node, before_leaf, after_leaf);
+        window.minis = committed.mini_roots.clone();
         let answer = Answer {
             steps: proofs,
             window,

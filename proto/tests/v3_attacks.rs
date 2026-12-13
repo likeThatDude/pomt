@@ -29,8 +29,8 @@ fn config() -> PipelineConfig {
         fill_round_ms: None,
         hold: HoldConfig {
             reads: 8,
-            macro_steps: 1000,
-            mini_steps: 125,
+            macro_steps: 1024,
+            mini_steps: 128,
             random_checks: 3,
             boundary_checks: 7,
             period_ms: PERIOD,
@@ -347,7 +347,7 @@ fn mini_round_precomputed_with_a_guessed_challenge_is_rejected() {
 }
 
 #[test]
-fn forged_tag_detection_follows_boundary_sampling() {
+fn forged_tag_is_detected_whether_or_not_its_boundary_is_sampled() {
     let mut cfg = config();
     cfg.hold.boundary_checks = 2;
     cfg.hold.hold_ms = 1.0;
@@ -376,7 +376,7 @@ fn forged_tag_detection_follows_boundary_sampling() {
         }
     }
     let rate = detected as f64 / runs as f64;
-    assert!((rate - 2.0 / 7.0).abs() < 0.12, "detection rate {rate}");
+    assert_eq!(rate, 1.0, "every tag is checked against its mini-round subtree root");
 }
 
 #[test]
@@ -947,4 +947,57 @@ fn honest_client_is_accepted_in_the_reply_to_its_last_answer() {
     });
     assert!(matches!(outcome, Some(Ok(_))), "{outcome:?}");
     assert!(accepted_on_answer, "acceptance waited for a timer after the last answer");
+}
+
+fn tagged_server(macros: u64, seed: u64) -> (HoldServer, Box<dyn FnMut() -> Seed + Send>, f64, u64) {
+    let settings = config();
+    let per = (settings.hold.macro_steps / settings.hold.mini_steps) as u64;
+    let mut fresh = challenge_source(seed);
+    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 32], [2u8; 32], [3u8; 64], 0.0);
+    let mut now = 0.0;
+    for index in 0..per * macros {
+        now = index as f64 * settings.hold.period_ms;
+        hold.release_due(now, &mut fresh);
+        hold.on_tag(index, garbage(index), now + 1.0, &mut fresh);
+    }
+    assert!(hold.outcome().is_none());
+    (hold, fresh, now + 1.0, per)
+}
+
+fn zero_commitment() -> proto::protocol::Commitment {
+    proto::protocol::Commitment { final_state: [0u8; 64], arena_root: [0u8; 32] }
+}
+
+#[test]
+fn commitment_that_skips_a_macro_round_is_rejected() {
+    let (mut hold, mut fresh, now, _) = tagged_server(2, 41);
+    hold.on_commit(1, zero_commitment(), now, &mut fresh);
+    assert_eq!(hold.outcome(), Some(&Err("commitment for macro-round 1, expected 0".to_string())));
+}
+
+#[test]
+fn second_commitment_while_the_first_is_unanswered_is_rejected_even_with_all_its_tags() {
+    let (mut hold, mut fresh, now, _) = tagged_server(2, 42);
+    let reply = hold.on_commit(0, zero_commitment(), now, &mut fresh);
+    assert!(matches!(reply.as_slice(), [ToClient::MacroChecks { index: 0, .. }]));
+    hold.on_commit(1, zero_commitment(), now + 1.0, &mut fresh);
+    assert_eq!(hold.outcome(), Some(&Err("commitment before previous macro-round was answered".to_string())));
+}
+
+#[test]
+fn answer_naming_another_macro_round_is_rejected_for_that_reason() {
+    let (mut hold, mut fresh, now, _) = tagged_server(2, 43);
+    hold.on_commit(0, zero_commitment(), now, &mut fresh);
+    let empty = proto::protocol::Answer { steps: Vec::new(), window: Default::default(), proofs: proto::protocol::TreeProofs { old_arena: Vec::new(), new_arena: Vec::new() } };
+    hold.on_answer(1, &empty, now + 1.0, &mut fresh);
+    assert_eq!(hold.outcome(), Some(&Err("answer for macro-round 1, expected 0".to_string())));
+}
+
+#[test]
+fn late_answer_is_rejected_by_the_hold_server_itself_without_a_tick() {
+    let (mut hold, mut fresh, now, _) = tagged_server(1, 44);
+    hold.on_commit(0, zero_commitment(), now, &mut fresh);
+    let empty = proto::protocol::Answer { steps: Vec::new(), window: Default::default(), proofs: proto::protocol::TreeProofs { old_arena: Vec::new(), new_arena: Vec::new() } };
+    hold.on_answer(0, &empty, now + config().hold.answer_ms + 1.0, &mut fresh);
+    assert_eq!(hold.outcome(), Some(&Err("macro-round 0: answer deadline missed".to_string())));
 }

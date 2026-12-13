@@ -59,8 +59,8 @@ fn env_fraction(name: &str, default: f64) -> f64 {
 }
 
 fn hold_config() -> HoldConfig {
-    let mini_steps = env_number("MINI_STEPS", 5_000) as u32;
-    let macro_steps = env_number("MACRO_STEPS", 100_000) as u32;
+    let mini_steps = env_number("MINI_STEPS", 4_096) as u32;
+    let macro_steps = env_number("MACRO_STEPS", 131_072) as u32;
     let pace = env_number("HOLD_PACE_PERCENT", 260) as f64 / 100.0;
     let slowest_ns = env_number("SESSION_SLOWEST_NS", 2250) as f64;
     let overhead_ms = env_number("HOLD_OVERHEAD_MS", 80) as f64;
@@ -89,6 +89,27 @@ fn hold_config() -> HoldConfig {
     }
 }
 
+/// Outside TEST_MODE the security parameters may not be weakened below the reviewed profile.
+fn check_production_floor(c: &Config) -> Result<(), String> {
+    let h = &c.hold;
+    h.validate(c.block_count)?;
+    let weak = [
+        ("CHECKS", c.checks < 3),
+        ("HOLD_RANDOM_CHECKS", h.random_checks < 3),
+        ("BOUNDARY_CHECKS", h.boundary_checks < 4),
+        ("FEE", h.fee_per_s < 1.0),
+        ("WINDOW_MAX_MS", h.window_max_ms > 300.0),
+        ("STRETCH_MAX", h.stretch_max > 2.0),
+        ("TAG_HARD_MS", h.hard_ms > 3000.0),
+        ("SESSION_SECONDS", h.hold_ms < 20_000.0),
+        ("ARENA_MB", c.block_count < (256 << 20) / 64),
+    ];
+    match weak.iter().find(|(_, bad)| *bad) {
+        Some((name, _)) => Err(format!("{name} is weaker than the production floor")),
+        None => Ok(()),
+    }
+}
+
 fn load_config() -> Config {
     let test_mode = std::env::var("TEST_MODE").is_ok_and(|v| v == "1");
     if !test_mode {
@@ -102,6 +123,10 @@ fn load_config() -> Config {
     let megabytes = env_number("ARENA_MB", 256);
     let block_count = megabytes * 1024 * 1024 / 64;
     let chunks = env_number("FILL_CHUNKS", 16);
+    if megabytes == 0 || chunks == 0 || chunks > block_count / 4 {
+        eprintln!("ARENA_MB must be positive and FILL_CHUNKS between 1 and the number of nodes; refusing to start");
+        std::process::exit(2);
+    }
     let host = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
     Config {
         bind: format!("{}:{}", host, env_number("PORT", 8080)).parse().expect("bad BIND/PORT"),
@@ -412,6 +437,16 @@ async fn serve_tls(bind: SocketAddr, router: Router) {
 #[tokio::main]
 async fn main() {
     let config = load_config();
+    if let Err(e) = config.hold.validate(config.block_count) {
+        eprintln!("bad hold configuration: {e}; refusing to start");
+        std::process::exit(2);
+    }
+    if !config.test_mode {
+        if let Err(e) = check_production_floor(&config) {
+            eprintln!("{e}; refusing to start without TEST_MODE=1");
+            std::process::exit(2);
+        }
+    }
     if config.test_mode {
         println!("WARNING: TEST_MODE=1, test-only features are on; never run this way in production");
         println!("WARNING: client-chosen arena sizes (MB): {:?}", config.client_sizes_mb);

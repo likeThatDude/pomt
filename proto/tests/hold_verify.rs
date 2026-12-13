@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_key, tag_key, tag_of};
+use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
 use proto::hold_server::{HoldConfig, HoldServer};
-use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, hash_leaf};
+use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, combine_level, hash_leaf};
 use proto::pipeline::ToClient;
 use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, write_window, written_before};
 use proto::{Block, Seed, State, fill_arena, plan_step_core};
@@ -15,8 +15,8 @@ const SEED: Seed = [7u8; 32];
 fn config() -> HoldConfig {
     HoldConfig {
         reads: 8,
-        macro_steps: 1000,
-        mini_steps: 125,
+        macro_steps: 1024,
+        mini_steps: 128,
         random_checks: 3,
         boundary_checks: 7,
         period_ms: 10.0,
@@ -120,17 +120,23 @@ impl Sim {
             trace.reads.push(specs);
         }
         self.state = state;
-        let last = plan.kind.write_position(first + p.mini_steps - 1, BC);
         if position + 1 == per {
             trace.new = self.arena.clone();
             trace.final_state = self.state;
         }
-        tag_of(&self.tag_key, mini, &self.arena[last as usize])
+        tag_of_root(&self.tag_key, mini, &mini_root(&p, &self.arena, mini / per, position))
     }
 }
 
 fn leaf(blocks: &[Block], i: u64) -> Vec<Block> {
     blocks[i as usize * LEAF_BLOCKS..(i as usize + 1) * LEAF_BLOCKS].to_vec()
+}
+
+fn mini_root(p: &HoldParams, blocks: &[Block], index: u64, position: u64) -> Hash {
+    let per_leaves = p.mini_steps as u64 / LEAF_BLOCKS as u64;
+    let node = p.mini_node(index, position);
+    let level = (node * per_leaves..(node + 1) * per_leaves).map(|l| hash_leaf(l, &leaf(blocks, l))).collect();
+    combine_level(level, p.mini_depth()).unwrap()
 }
 
 fn tree(blocks: &[Block]) -> HashTree {
@@ -178,13 +184,15 @@ fn build_answer(t: &Trace, checks: &[u32], f: &Forge) -> Answer {
         new_arena: collect_multiproof(leaves, &claims.new_arena.keys().copied().collect::<BTreeSet<_>>(), |d, i| new_tree.node(d, i)),
     };
     let old_src = if f.window_old_from_commit { &new_tree } else { &old_tree };
-    let window = collect_window_proof(
+    let mut window = collect_window_proof(
         &write_window(&t.plan, BC),
         |d, i| old_src.node(d, i),
         |d, i| new_tree.node(d, i),
         |l| leaf(&t.old, l),
         |l| leaf(f.commit_new, l),
     );
+    let params = config().params(BC);
+    window.minis = (0..params.minis_per_macro()).map(|pos| mini_root(&params, f.commit_new, 0, pos)).collect();
     Answer { steps, window, proofs }
 }
 
@@ -464,4 +472,97 @@ fn failed_hold_session_ignores_further_messages_and_stays_failed() -> () {
     let empty = Answer { steps: Vec::new(), window: Default::default(), proofs: TreeProofs { old_arena: Vec::new(), new_arena: Vec::new() } };
     assert!(run.server.on_answer(0, &empty, run.now + 4000.0, &mut *run.fresh).is_empty());
     assert!(matches!(run.server.outcome(), Some(Err(_))), "failed hold session became {:?}", run.server.outcome());
+}
+
+fn splice(real_old: &[Block], computed: &[Block], window: &proto::merkle::BlockWindow) -> Vec<Block> {
+    (0..real_old.len()).map(|i| if window.contains(i as u64) { computed[i] } else { real_old[i] }).collect()
+}
+
+/// Answer whose old-side openings come from the attacker's invented arena, while the window proof
+/// is built honestly from the real previous tree, so only the membership of old openings can catch it.
+fn answer_with_invented_old(t: &Trace, checks: &[u32], real_old: &[Block]) -> Answer {
+    let window = write_window(&t.plan, BC);
+    let commit_new = splice(real_old, &t.new, &window);
+    let mut answer = build_answer(t, checks, &Forge { commit_new: &commit_new, open_new: &commit_new, window_old_from_commit: false });
+    let real_tree = tree(real_old);
+    let new_tree = tree(&commit_new);
+    let mut proof = collect_window_proof(&window, |d, i| real_tree.node(d, i), |d, i| new_tree.node(d, i), |l| leaf(real_old, l), |l| leaf(&commit_new, l));
+    proof.minis = answer.window.minis.clone();
+    answer.window = proof;
+    answer
+}
+
+#[test]
+fn old_openings_invented_outside_the_previous_root_are_rejected() {
+    let (mut run, _) = start(Reads::Honest, config());
+    let window = write_window(&run.sim.params.macro_plan(0), BC);
+    let real_old = run.sim.arena.clone();
+    for (i, b) in run.sim.arena.iter_mut().enumerate() {
+        if !window.contains(i as u64) {
+            *b = [0x5a; 64];
+        }
+    }
+    let r = play_macro0(
+        &mut run,
+        None,
+        |t| Commitment { final_state: t.final_state, arena_root: tree(&splice(&real_old, &t.new, &write_window(&t.plan, BC))).root() },
+        |t, c| answer_with_invented_old(t, c, &real_old),
+    );
+    assert_rejected(r, "old openings not in previous arena root");
+}
+
+fn reprove(t: &Trace, mut answer: Answer) -> Answer {
+    let claims = collect_claims(&answer.steps).expect("consistent claims");
+    let leaves = BC / LEAF_BLOCKS as u64;
+    let (old_tree, new_tree) = (tree(&t.old), tree(&t.new));
+    answer.proofs = TreeProofs {
+        old_arena: collect_multiproof(leaves, &claims.old_arena.keys().copied().collect::<BTreeSet<_>>(), |d, i| old_tree.node(d, i)),
+        new_arena: collect_multiproof(leaves, &claims.new_arena.keys().copied().collect::<BTreeSet<_>>(), |d, i| new_tree.node(d, i)),
+    };
+    answer
+}
+
+fn old_side(t: &Trace, opening: &LeafOpening) -> LeafOpening {
+    LeafOpening { side: TreeSide::Old, leaf: opening.leaf, blocks: leaf(&t.old, opening.leaf) }
+}
+
+#[test]
+fn previous_block_opened_on_the_old_side_is_rejected() {
+    let r = verdict(Reads::Honest, honest_commit, |t, c| {
+        let mut answer = honest_answer(t, c);
+        let k = c.iter().position(|&j| j > 0).unwrap();
+        let before = answer.steps[k].before.take().unwrap();
+        answer.steps[k].before = Some(old_side(t, &before));
+        reprove(t, answer)
+    });
+    assert_rejected(r, "bad previous block");
+}
+
+#[test]
+fn old_value_opened_on_the_new_side_is_rejected() {
+    let r = verdict(Reads::Honest, honest_commit, |t, c| {
+        let mut answer = honest_answer(t, c);
+        let k = c.iter().position(|&j| j > 0).unwrap();
+        answer.steps[k].old = answer.steps[k].after.clone();
+        reprove(t, answer)
+    });
+    assert_rejected(r, "bad read or old value");
+}
+
+#[test]
+fn every_macro_round_gets_the_configured_number_of_distinct_checks() {
+    let cfg = config();
+    let (mut run, _) = start(Reads::Honest, cfg);
+    let mut seen = None;
+    let _ = play_macro0(&mut run, None, honest_commit, |t, c| {
+        seen = Some(c.to_vec());
+        honest_answer(t, c)
+    });
+    let checks = seen.expect("checks were sent");
+    let distinct: BTreeSet<u32> = checks.iter().copied().collect();
+    assert_eq!(distinct.len(), checks.len());
+    assert_eq!(checks.len(), 2 + cfg.boundary_checks.min(7) + cfg.random_checks);
+    let per = cfg.macro_steps / cfg.mini_steps;
+    let inner = checks.iter().filter(|&&j| j != 0 && (j + 1) % cfg.mini_steps != 0).count();
+    assert!(inner >= cfg.random_checks - 1, "random checks missing: {checks:?} ({per} mini-rounds)");
 }

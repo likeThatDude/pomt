@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 
-use crate::hold::{HoldParams, mini_absorb, mini_key, tag_key, tag_of};
-use crate::merkle::{Hash, LEAF_BLOCKS, multiproof_reaches_root, window_roots};
+use crate::hold::{HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
+use crate::merkle::{Hash, LEAF_BLOCKS, combine_level, multiproof_reaches_root, window_rewritten_nodes, window_roots};
 use crate::pipeline::ToClient;
 use crate::protocol::{Answer, Commitment, LeafOpening, RoundPlan, StepProof, TreeSide, collect_claims, lines_to_node, write_window, written_before};
 use crate::wire::HoldStatus;
@@ -50,6 +50,9 @@ impl HoldConfig {
         }
         if !(self.fee_per_s >= 0.0 && self.fee_per_s.is_finite() && self.fee_base_ms >= 0.0 && self.stretch_max >= 1.0 && self.hold_ms > 0.0) {
             return Err("fee must be non-negative, stretch at least 1 and hold time positive".to_string());
+        }
+        if 2 + self.boundary_checks + self.random_checks > 256 {
+            return Err("at most 256 checks per macro-round fit in a message".to_string());
         }
         if self.max_in_flight == 0 || self.warmup_tags == 0 {
             return Err("in-flight limit and warm-up must be positive".to_string());
@@ -123,14 +126,46 @@ impl HoldVerifier {
         if written != w || open_block(&proof.after, TreeSide::New, w) != Some(&new) {
             return Err(format!("step {j}: written block not in new arena root"));
         }
-        if (j + 1) % mini_steps == 0 {
-            let tag = record.tags.get(position).ok_or("missing tag")?;
-            if tag_of(&self.tag_key, mini, &new) != *tag {
-                return Err(format!("mini-round {mini}: tag does not match the committed boundary block"));
-            }
-        }
         if j + 1 == plan.steps && state != commitment.final_state {
             return Err("last step does not match final state".to_string());
+        }
+        Ok(())
+    }
+
+    /// Every tag must be the tag of its mini-round subtree root, and these roots must make up the new window
+    /// that the window proof just tied to the new arena root. So all blocks of a mini-round are fixed when its tag arrives.
+    fn verify_tags(&self, record: &MacroRecord, answer: &Answer) -> Result<(), String> {
+        let p = self.params;
+        let per = p.minis_per_macro();
+        let minis = &answer.window.minis;
+        if minis.len() as u64 != per {
+            return Err("wrong number of mini-round roots".to_string());
+        }
+        for (position, (root, tag)) in minis.iter().zip(&record.tags).enumerate() {
+            if tag_of_root(&self.tag_key, record.first_mini + position as u64, root) != *tag {
+                return Err(format!("mini-round {}: tag does not match the mini-round subtree", record.first_mini + position as u64));
+            }
+        }
+        let k = p.mini_depth();
+        let nodes = window_rewritten_nodes(&crate::protocol::write_window(&record.plan, p.block_count)).ok_or("window not aligned to mini-rounds")?;
+        if nodes.len() != answer.window.new_rewritten.len() {
+            return Err("malformed write window proof".to_string());
+        }
+        let first_node = p.mini_node(record.index, 0);
+        let nodes_total = p.block_count / p.mini_steps as u64;
+        for (&(depth, index), claimed) in nodes.iter().zip(&answer.window.new_rewritten) {
+            if depth < k {
+                return Err("window not aligned to mini-rounds".to_string());
+            }
+            let lo = index << (depth - k);
+            let hi = ((index + 1) << (depth - k)).min(nodes_total);
+            let level: Vec<Hash> = (lo..hi)
+                .map(|node| minis.get(((node + nodes_total - first_node) % nodes_total) as usize).copied())
+                .collect::<Option<_>>()
+                .ok_or("mini-round roots do not cover the window")?;
+            if combine_level(level, depth - k) != Some(*claimed) {
+                return Err("mini-round roots do not match the new window".to_string());
+            }
         }
         Ok(())
     }
@@ -166,6 +201,7 @@ impl HoldVerifier {
             }
             self.verify_step(record, commitment, proof)?;
         }
+        self.verify_tags(record, answer)?;
         self.arena_root = commitment.arena_root;
         self.final_state = commitment.final_state;
         Ok(())
@@ -537,11 +573,14 @@ impl HoldServer {
         if self.outcome.is_some() {
             return Vec::new();
         }
-        let Some((pending, _)) = self.pending_answer else {
+        let Some((pending, deadline)) = self.pending_answer else {
             return self.fail("answer without checks".to_string());
         };
         if pending != index {
             return self.fail(format!("answer for macro-round {index}, expected {pending}"));
+        }
+        if now > deadline {
+            return self.fail(format!("macro-round {index}: answer deadline missed"));
         }
         self.pending_answer = None;
         let position = self.macros.iter().position(|r| r.index == index).unwrap();
