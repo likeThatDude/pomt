@@ -17,13 +17,13 @@ fn config() -> PipelineConfig {
     PipelineConfig {
         block_count: 1 << 13,
         sweep: SweepPlan {
-            chunk_steps: 2048,
+            chunk_steps: 512,
             first_refs: 8,
             second_refs: 4,
         },
         checks: 3,
         slack_ms: 1000.0,
-        sweep_step_ns: 3000.0,
+        sweep_step_ns: 12000.0,
         answer_ms: 2000.0,
         schedule: None,
         fill_round_ms: None,

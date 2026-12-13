@@ -6,6 +6,7 @@ use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_win
 use proto::pipeline::ToClient;
 use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, write_window, written_before};
 use proto::{Block, Seed, State, fill_arena, plan_step_core};
+use proto::protocol::lines_to_node;
 
 const LOG_BLOCKS: u32 = 13;
 const BC: u64 = 1 << LOG_BLOCKS;
@@ -87,39 +88,39 @@ impl Sim {
             let arena = &self.arena;
             let old = &trace.old;
             let mode = self.mode;
-            let (w, _, new) = plan_step_core(
+            let written = plan_step_core(
                 &plan.kind,
                 j,
                 &mut state,
                 BC,
                 key,
-                |a| {
+                |a, _| {
                     let honest_side = if written_before(a, j, &plan, BC) { TreeSide::New } else { TreeSide::Old };
                     match mode {
                         Reads::Honest => {
                             specs.push((honest_side, a));
-                            Some(&arena[a as usize])
+                            Some(std::slice::from_ref(&arena[a as usize]))
                         }
                         Reads::Stale => {
                             specs.push((TreeSide::Old, a));
-                            Some(&old[a as usize])
+                            Some(std::slice::from_ref(&old[a as usize]))
                         }
                         Reads::Folded => {
                             let a2 = a % (BC / 2);
                             if honest_side == TreeSide::Old && !window.contains(a2) && !window.contains(a) {
                                 specs.push((TreeSide::Old, a2));
-                                Some(&old[a2 as usize])
+                                Some(std::slice::from_ref(&old[a2 as usize]))
                             } else {
                                 specs.push((honest_side, a));
-                                Some(&arena[a as usize])
+                                Some(std::slice::from_ref(&arena[a as usize]))
                             }
                         }
                     }
                 },
-                |w| Some(arena[w as usize]),
+                |w, _| Some(lines_to_node(std::slice::from_ref(&arena[w as usize]))),
             )
             .unwrap();
-            self.arena[w as usize] = new;
+            self.arena[written.addr as usize] = written.new[0];
             trace.reads.push(specs);
         }
         self.state = state;

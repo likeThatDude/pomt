@@ -7,7 +7,6 @@ const CHUNK_END: u32 = 2;
 const ROOT: u32 = 8;
 const KEYED_HASH: u32 = 16;
 const BLOCK_LEN: u32 = 64;
-const LEAF_TAIL_LEN: u32 = 9;
 
 const fn message_schedule() -> [[usize; 16]; 7] {
     let mut schedule = [[0usize; 16]; 7];
@@ -76,7 +75,7 @@ fn round(v: &mut [v128; 16], m: &[v128; 16], r: usize) {
 }
 
 #[inline(always)]
-fn compress(cv: &mut [v128; 8], m: &[v128; 16], block_len: u32, flags: u32) {
+fn compress(cv: &mut [v128; 8], m: &[v128; 16], counter: [v128; 2], block_len: u32, flags: u32) {
     let mut v = [
         cv[0],
         cv[1],
@@ -90,8 +89,8 @@ fn compress(cv: &mut [v128; 8], m: &[v128; 16], block_len: u32, flags: u32) {
         u32x4_splat(IV[1]),
         u32x4_splat(IV[2]),
         u32x4_splat(IV[3]),
-        u32x4_splat(0),
-        u32x4_splat(0),
+        counter[0],
+        counter[1],
         u32x4_splat(block_len),
         u32x4_splat(flags),
     ];
@@ -149,30 +148,23 @@ fn finish(cv: &[v128; 8], out: &mut [[u8; 32]; 4]) {
     }
 }
 
-pub fn leaves(indices: [u64; 4], data: [&[u8; 256]; 4], out: &mut [[u8; 32]; 4]) {
-    let mut cv = IV.map(|word| u32x4_splat(word));
-    let header = |lane: usize| {
-        let first = u64::from_le_bytes(data[lane][..8].try_into().unwrap());
-        u64x2(b'L' as u64 | indices[lane] << 8, indices[lane] >> 56 | first << 8)
-    };
-    let rows = std::array::from_fn(|lane| [header(lane), load(data[lane], 7), load(data[lane], 23), load(data[lane], 39)]);
-    compress(&mut cv, &transposed_words(rows), BLOCK_LEN, CHUNK_START);
-    for block in 1..4 {
-        let rows = std::array::from_fn(|lane| std::array::from_fn(|q| load(data[lane], 64 * block + 16 * q - 9)));
-        compress(&mut cv, &transposed_words(rows), BLOCK_LEN, 0);
+pub fn leaves(key: &[u8; 32], indices: [u64; 4], data: [&[u8; 256]; 4], out: &mut [[u8; 32]; 4]) {
+    let mut cv: [v128; 8] = std::array::from_fn(|i| u32x4_splat(u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap())));
+    let counter = [
+        u32x4(indices[0] as u32, indices[1] as u32, indices[2] as u32, indices[3] as u32),
+        u32x4((indices[0] >> 32) as u32, (indices[1] >> 32) as u32, (indices[2] >> 32) as u32, (indices[3] >> 32) as u32),
+    ];
+    let flags = [KEYED_HASH | CHUNK_START, KEYED_HASH, KEYED_HASH, KEYED_HASH | CHUNK_END];
+    for block in 0..4 {
+        let rows = std::array::from_fn(|lane| std::array::from_fn(|q| load(data[lane], 64 * block + 16 * q)));
+        compress(&mut cv, &transposed_words(rows), counter, BLOCK_LEN, flags[block]);
     }
-    let zero = u32x4_splat(0);
-    let rows = std::array::from_fn(|lane| {
-        let tail = i8x16_shuffle::<7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16>(load(data[lane], 240), zero);
-        [tail, zero, zero, zero]
-    });
-    compress(&mut cv, &transposed_words(rows), LEAF_TAIL_LEN, CHUNK_END | ROOT);
     finish(&cv, out);
 }
 
 pub fn nodes(key: &[u8; 32], left: [&[u8; 32]; 4], right: [&[u8; 32]; 4], out: &mut [[u8; 32]; 4]) {
     let mut cv: [v128; 8] = std::array::from_fn(|i| u32x4_splat(u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap())));
     let rows = std::array::from_fn(|lane| [load(left[lane], 0), load(left[lane], 16), load(right[lane], 0), load(right[lane], 16)]);
-    compress(&mut cv, &transposed_words(rows), BLOCK_LEN, KEYED_HASH | CHUNK_START | CHUNK_END | ROOT);
+    compress(&mut cv, &transposed_words(rows), [u32x4_splat(0), u32x4_splat(0)], BLOCK_LEN, KEYED_HASH | CHUNK_START | CHUNK_END | ROOT);
     finish(&cv, out);
 }

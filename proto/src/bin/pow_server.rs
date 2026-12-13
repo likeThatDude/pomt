@@ -107,17 +107,17 @@ fn load_config() -> Config {
         bind: format!("{}:{}", host, env_number("PORT", 8080)).parse().expect("bad BIND/PORT"),
         block_count,
         sweep: SweepPlan {
-            chunk_steps: (block_count / chunks) as u32,
+            chunk_steps: (block_count / 4 / chunks) as u32,
             first_refs: 8,
             second_refs: 4,
         },
         checks: env_number("CHECKS", 3) as usize,
         hold: hold_config(),
         setup_seconds: env_number("SETUP_SECONDS", 60),
-        sweep_step_ns: env_number("SWEEP_STEP_NS", 2000),
+        sweep_step_ns: env_number("SWEEP_STEP_NS", 8000),
         slack_ms: env_number("SLACK_MS", 300),
         answer_ms: env_number("ANSWER_MS", 2000),
-        sweep_slowest_ns: env_number("SWEEP_SLOWEST_NS", 1200),
+        sweep_slowest_ns: env_number("SWEEP_SLOWEST_NS", 4800),
         pace_percent: env_number("PACE_PERCENT", 130),
         pace_round_ms: env_number("PACE_ROUND_MS", 250),
         pace_budget_ms: env_number("PACE_BUDGET_MS", 3000),
@@ -143,7 +143,7 @@ fn pipeline_config(config: &Config, block_count: u64, overrides: &ClientOverride
     let mut pipeline = PipelineConfig {
         block_count,
         sweep: SweepPlan {
-            chunk_steps: (block_count / config.fill_chunks) as u32,
+            chunk_steps: (block_count / 4 / config.fill_chunks) as u32,
             ..config.sweep
         },
         checks: config.checks,

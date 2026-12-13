@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::driver::{ClientDriver, DriverOutcome};
-use crate::{Mix, WriteMix, fill_arena, run_steps_with_write, sweep_step_core};
+use crate::{Mix, WriteMix, fill_arena, run_steps_with_write, sweep_line_step_core};
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
@@ -146,7 +146,7 @@ pub extern "C" fn pow_sweep_bench(steps: u32, refs: u32, read_span: u32) -> u32 
     let span = if read_span == 0 { block_count } else { read_span as u64 };
     for step in 0..steps as u64 {
         let index = first + step % (block_count - first);
-        let (written, _, new) = sweep_step_core(&mut state, index, refs, 0, |a| Some(arena.block(a % span)), |w| Some(*arena.block(w))).unwrap();
+        let (written, _, new) = sweep_line_step_core(&mut state, index, refs, 0, |a| Some(arena.block(a % span)), |w| Some(*arena.block(w))).unwrap();
         arena.set_block(written, new);
     }
     state[0] as u32

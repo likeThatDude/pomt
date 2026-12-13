@@ -45,13 +45,13 @@ fn config(hold_ms: f64, schedule: Option<Schedule>) -> PipelineConfig {
     PipelineConfig {
         block_count: BLOCKS,
         sweep: SweepPlan {
-            chunk_steps: 1024,
+            chunk_steps: 256,
             first_refs: 8,
             second_refs: 4,
         },
         checks: 8,
         slack_ms: SLACK_MS,
-        sweep_step_ns: 2000.0,
+        sweep_step_ns: 8000.0,
         answer_ms: ANSWER_MS,
         schedule,
         fill_round_ms: None,
@@ -603,7 +603,7 @@ fn messages_after_failure_never_accept() {
 }
 
 const SCHEDULE: Schedule = Schedule {
-    sweep_step_ns: 2000.0,
+    sweep_step_ns: 8000.0,
     pace_factor: 1.0,
     round_ms: 5.0,
     budget_ms: 60.0,

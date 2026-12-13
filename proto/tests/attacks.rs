@@ -2,20 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use proto::merkle::{
-    HashTree, LEAF_BLOCKS, build_arena_tree, collect_multiproof, collect_window_proof, hash_node, leaf_blocks, multiproof_reaches_root,
+    HashTree, LEAF_BLOCKS, MAX_LEAF_INDEX, build_arena_tree, collect_multiproof, collect_window_proof, hash_node, leaf_blocks,
+    multiproof_reaches_root,
 };
 use proto::protocol::{
     Answer, Checks, Client, Commitment, LeafOpening, RoundPlan, ServerSession, StepProof, SweepPlan, TreeProofs, TreeSide, collect_claims,
     initial_state, write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
-use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_write};
+use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key};
+use proto::protocol::lines_to_node;
 
 const BLOCKS: u64 = 3000;
 const STEPS: u32 = 500;
 const READS: u32 = 8;
 const SWEEP: SweepPlan = SweepPlan {
-    chunk_steps: 1024,
+    chunk_steps: 256,
     first_refs: 8,
     second_refs: 4,
 };
@@ -61,6 +63,7 @@ struct Attacker {
     tamper_block: Option<u64>,
     garbage_window: bool,
     substitute_reads: bool,
+    forge_line: Option<(u32, usize)>,
     end_arena: Option<Arena>,
     final_state: State,
     start_state: State,
@@ -78,6 +81,7 @@ impl Attacker {
             tamper_block: None,
             garbage_window: false,
             substitute_reads: false,
+            forge_line: None,
             end_arena: None,
             final_state: initial_state(seed),
             start_state: initial_state(seed),
@@ -98,21 +102,28 @@ impl Attacker {
         self.honest_reads && written_before(addr, step, &self.plan, BLOCKS)
     }
 
-    fn value_at(&self, addr: u64, step: u32) -> &Block {
-        if self.written_now(addr, step) {
-            &self.end_arena.as_ref().unwrap().blocks()[addr as usize]
-        } else {
-            &self.arena.blocks()[addr as usize]
-        }
+    fn value_lines(&self, addr: u64, len: usize, step: u32) -> &[Block] {
+        let source = if self.written_now(addr, step) { self.end_arena.as_ref().unwrap() } else { &self.arena };
+        &source.blocks()[addr as usize..addr as usize + len]
+    }
+
+    fn lines(&self) -> usize {
+        self.plan.kind.lines() as usize
+    }
+
+    fn record(&self, j: u32) -> &[Block] {
+        let l = self.lines();
+        &self.records[j as usize * l..(j as usize + 1) * l]
     }
 
     fn read_addr(&self, addr: u64) -> u64 {
         if self.substitute_reads { addr % LEAF_BLOCKS as u64 } else { addr }
     }
 
-    fn read_value(&self, addr: u64, step: u32) -> &Block {
+    fn read_lines(&self, addr: u64, len: usize, step: u32) -> &[Block] {
         let source = if self.written_now(addr, step) { self.end_arena.as_ref().unwrap() } else { &self.arena };
-        &source.blocks()[self.read_addr(addr) as usize]
+        let a = self.read_addr(addr) as usize;
+        &source.blocks()[a..a + len]
     }
 
     fn compute_round(&mut self, plan: &RoundPlan, challenge: &Seed) -> Commitment {
@@ -124,21 +135,29 @@ impl Attacker {
         let mut state = self.start_state;
         for j in 0..plan.steps {
             let source = if self.honest_reads { &working } else { &self.arena };
-            let (w, _, new) = plan_step_core(
+            let written = plan_step_core(
                 &plan.kind,
                 j,
                 &mut state,
                 BLOCKS,
                 self.key,
-                |a| {
+                |a, len| {
                     let read_source = if self.written_now(a, j) { &working } else { &self.arena };
-                    Some(&read_source.blocks()[self.read_addr(a) as usize])
+                    let a = self.read_addr(a) as usize;
+                    Some(&read_source.blocks()[a..a + len])
                 },
-                |w| Some(source.blocks()[w as usize]),
+                |w, len| Some(lines_to_node(&source.blocks()[w as usize..w as usize + len])),
             )
             .unwrap();
-            working.set_block(w, new);
-            self.records.push(new);
+            let mut new = written.new;
+            if let Some((step, line)) = self.forge_line.filter(|f| f.0 == j && f.1 < written.len) {
+                new[line] = [0x5A; 64];
+                state = plan.kind.state_after(&new[..written.len]).unwrap();
+            }
+            for (k, line) in new[..written.len].iter().enumerate() {
+                working.set_block(written.addr + k as u64, *line);
+            }
+            self.records.extend_from_slice(&new[..written.len]);
         }
         self.final_state = state;
         self.end_arena = Some(working);
@@ -158,25 +177,30 @@ impl Attacker {
 
     fn publish_garbage_window(&mut self) {
         let last = self.plan.steps - 1;
+        let l = self.lines();
         for j in 0..last {
             let w = self.plan.kind.write_position(j, BLOCKS);
-            let garbage = [(j % 251) as u8 + 1; 64];
-            self.end_arena.as_mut().unwrap().set_block(w, garbage);
-            self.records[j as usize] = garbage;
+            for k in 0..l {
+                let garbage = [((j as usize * l + k) % 251) as u8 + 1; 64];
+                self.end_arena.as_mut().unwrap().set_block(w + k as u64, garbage);
+                self.records[j as usize * l + k] = garbage;
+            }
         }
-        let mut state = state_after_write(&self.records[last as usize - 1]);
-        let (w, _, new) = plan_step_core(
+        let mut state = self.plan.kind.state_after(self.record(last - 1)).unwrap();
+        let written = plan_step_core(
             &self.plan.kind,
             last,
             &mut state,
             BLOCKS,
             self.key,
-            |a| Some(self.read_value(a, last)),
-            |w| Some(*self.value_at(w, last)),
+            |a, len| Some(self.read_lines(a, len, last)),
+            |w, len| Some(lines_to_node(self.value_lines(w, len, last))),
         )
         .unwrap();
-        self.end_arena.as_mut().unwrap().set_block(w, new);
-        self.records[last as usize] = new;
+        for (k, line) in written.new_lines().iter().enumerate() {
+            self.end_arena.as_mut().unwrap().set_block(written.addr + k as u64, *line);
+            self.records[last as usize * l + k] = *line;
+        }
         self.final_state = state;
     }
 
@@ -204,7 +228,7 @@ impl Attacker {
             .iter()
             .map(|&j| {
                 let w = self.plan.kind.write_position(j, BLOCKS);
-                let mut state = if j == 0 { self.start_state } else { state_after_write(&self.records[j as usize - 1]) };
+                let mut state = if j == 0 { self.start_state } else { self.plan.kind.state_after(self.record(j - 1)).unwrap() };
                 let mut addrs = Vec::new();
                 plan_step_core(
                     &self.plan.kind,
@@ -212,11 +236,11 @@ impl Attacker {
                     &mut state,
                     BLOCKS,
                     self.key,
-                    |a| {
+                    |a, len| {
                         addrs.push(a);
-                        Some(self.read_value(a, j))
+                        Some(self.read_lines(a, len, j))
                     },
-                    |w| Some(*self.value_at(w, j)),
+                    |w, len| Some(lines_to_node(self.value_lines(w, len, j))),
                 );
                 let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, BLOCKS)) };
                 StepProof {
@@ -285,10 +309,10 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
     let chunk = SWEEP.chunk_steps as u64;
     let sweep_round = |start: u64, refs: u32| RoundPlan {
         kind: StepKind::Sweep { refs, start },
-        steps: chunk.min(BLOCKS - start) as u32,
+        steps: chunk.min(BLOCKS / 4 - start) as u32,
     };
-    let mut plans: Vec<RoundPlan> = (0..BLOCKS.div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.first_refs)).collect();
-    plans.extend((0..BLOCKS.div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.second_refs)));
+    let mut plans: Vec<RoundPlan> = (0..(BLOCKS / 4).div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.first_refs)).collect();
+    plans.extend((0..(BLOCKS / 4).div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.second_refs)));
     plans.extend((0..4u64).map(|r| RoundPlan {
         kind: StepKind::Session {
             reads: READS,
@@ -303,7 +327,7 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
         transcript.update(&commitment.final_state);
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "9560b79b28ae4a682c8b6e2043fd82a9638a73345bb59bdd0829410cdfea9b83");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "74b5610fd8b9b2653ed717ca112bf1e4cee4fabe7606dc50fe5bdfb5ad129eaf");
 }
 
 #[test]
@@ -328,12 +352,12 @@ fn server_schedules_fill_then_a_sliding_session_window() -> () {
         server.verify(&client.answer(&checks)).unwrap();
     }
     let expected = vec![
-        (StepKind::Sweep { refs: 8, start: 0 }, 1024),
-        (StepKind::Sweep { refs: 8, start: 1024 }, 1024),
-        (StepKind::Sweep { refs: 8, start: 2048 }, 952),
-        (StepKind::Sweep { refs: 4, start: 0 }, 1024),
-        (StepKind::Sweep { refs: 4, start: 1024 }, 1024),
-        (StepKind::Sweep { refs: 4, start: 2048 }, 952),
+        (StepKind::Sweep { refs: 8, start: 0 }, 256),
+        (StepKind::Sweep { refs: 8, start: 256 }, 256),
+        (StepKind::Sweep { refs: 8, start: 512 }, 238),
+        (StepKind::Sweep { refs: 4, start: 0 }, 256),
+        (StepKind::Sweep { refs: 4, start: 256 }, 256),
+        (StepKind::Sweep { refs: 4, start: 512 }, 238),
         (StepKind::Session { reads: READS, start: 0 }, STEPS),
         (StepKind::Session { reads: READS, start: 500 }, STEPS),
         (StepKind::Session { reads: READS, start: 1000 }, STEPS),
@@ -755,15 +779,15 @@ fn verify_without_commitment_consumes_the_round() -> () {
 #[test]
 fn honest_client_passes_for_many_arena_and_window_sizes() -> () {
     let cases = [
-        (3000u64, 3000u32, 3000u32, 6u32),
-        (3000, 1, 1024, 10),
-        (3000, 498, 1024, 16),
-        (3000, 499, 1000, 16),
-        (3000, 500, 3000, 12),
-        (3000, 2999, 2999, 8),
-        (8, 8, 8, 5),
-        (8, 3, 5, 10),
-        (4100, 1023, 1025, 16),
+        (3000u64, 3000u32, 750u32, 6u32),
+        (3000, 1, 256, 10),
+        (3000, 498, 256, 16),
+        (3000, 499, 250, 16),
+        (3000, 500, 750, 12),
+        (3000, 2999, 749, 8),
+        (8, 8, 2, 5),
+        (8, 3, 1, 10),
+        (4100, 1023, 256, 16),
     ];
     for (blocks, session_steps, chunk_steps, rounds) in cases {
         let sweep = SweepPlan { chunk_steps, ..SWEEP };
@@ -807,4 +831,112 @@ fn malformed_window_proofs_are_rejected_without_crashing_server() -> () {
         let verdict = catch_unwind(AssertUnwindSafe(|| server.verify(&answer)));
         assert!(matches!(verdict, Ok(Err(_))), "damage {damage}");
     }
+}
+
+fn first_fill_round_with(configure: impl FnOnce(&mut Attacker)) -> Result<(), String> {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    configure(&mut attacker);
+    run_attacker_round(&mut attacker, &mut server, &challenge_for(0))
+}
+
+#[test]
+fn honest_attacker_passes_the_first_fill_round() -> () {
+    assert_eq!(first_fill_round_with(|_| ()), Ok(()));
+}
+
+#[test]
+fn forged_line_in_a_checked_fill_node_is_rejected_even_with_a_consistent_chain() -> () {
+    let last = SWEEP.chunk_steps - 1;
+    for (step, line) in [(0, 0), (0, 3), (last, 1), (last, 3)] {
+        let verdict = first_fill_round_with(|a| a.forge_line = Some((step, line)));
+        assert!(verdict.is_err(), "step {step} line {line}");
+    }
+}
+
+#[test]
+fn committed_last_line_differing_from_the_computed_node_is_rejected() -> () {
+    let last_node = SWEEP.chunk_steps as u64 - 1;
+    for line in 0..4 {
+        let verdict = first_fill_round_with(|a| a.tamper_block = Some(last_node * 4 + line));
+        assert!(verdict.is_err(), "line {line}");
+    }
+}
+
+fn first_fill_answer() -> (ServerSession, Answer, RoundPlan) {
+    let (mut client, mut server) = start_session();
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    client.run_round(&plan, &challenge);
+    let checks = server.accept_commitment(client.commit(), 16);
+    (server, client.answer(&checks), plan)
+}
+
+fn verify_without_panic(server: &mut ServerSession, answer: &Answer) -> Result<(), String> {
+    catch_unwind(AssertUnwindSafe(|| server.verify(answer))).expect("server panicked")
+}
+
+#[test]
+fn fill_answer_is_accepted_before_tampering() -> () {
+    let (mut server, answer, _) = first_fill_answer();
+    assert_eq!(verify_without_panic(&mut server, &answer), Ok(()));
+}
+
+#[test]
+fn leaf_indices_beyond_the_arena_are_rejected_without_panic() -> () {
+    for leaf in [u64::MAX, 1 << 54, (1 << 54) - 1, 1 << 32, BLOCKS / 4] {
+        let (mut server, mut answer, _) = first_fill_answer();
+        let step = answer.steps.iter_mut().find(|p| !p.reads.is_empty()).unwrap();
+        step.reads[0].leaf = leaf;
+        assert!(verify_without_panic(&mut server, &answer).is_err(), "leaf {leaf}");
+        let (mut server, mut answer, _) = first_fill_answer();
+        answer.steps[0].after.leaf = leaf;
+        assert!(verify_without_panic(&mut server, &answer).is_err(), "after leaf {leaf}");
+    }
+}
+
+#[test]
+fn leaf_indices_that_wrap_the_leaf_hash_counter_are_refused() -> () {
+    let (_, answer, _) = first_fill_answer();
+    assert!(collect_claims(&answer.steps).is_some());
+    let leaf = answer.steps[0].after.leaf;
+    for wrapped in [leaf + MAX_LEAF_INDEX, MAX_LEAF_INDEX, u64::MAX] {
+        let (_, mut answer, _) = first_fill_answer();
+        answer.steps[0].after.leaf = wrapped;
+        assert!(collect_claims(&answer.steps).is_none(), "leaf {wrapped}");
+    }
+}
+
+#[test]
+fn written_node_opened_as_an_empty_leaf_is_rejected() -> () {
+    let (mut server, mut answer, _) = first_fill_answer();
+    let step = answer.steps.iter_mut().find(|p| !p.reads.is_empty()).unwrap();
+    step.reads[0].blocks = vec![[0u8; 64]; 4];
+    assert!(verify_without_panic(&mut server, &answer).is_err());
+    let (mut server, mut answer, _) = first_fill_answer();
+    answer.steps[1].after.blocks = vec![[0u8; 64]; 4];
+    assert!(verify_without_panic(&mut server, &answer).is_err());
+}
+
+#[test]
+fn read_node_with_a_line_taken_from_another_node_is_rejected() -> () {
+    for line in 0..4 {
+        let (mut server, mut answer, _) = first_fill_answer();
+        let step = answer.steps.iter_mut().find(|p| p.reads.len() >= 2 && p.reads[0].leaf != p.reads[1].leaf).unwrap();
+        step.reads[0].blocks[line] = step.reads[1].blocks[line];
+        assert!(verify_without_panic(&mut server, &answer).is_err(), "line {line}");
+    }
+}
+
+#[test]
+fn previous_node_with_a_partial_or_foreign_opening_is_rejected() -> () {
+    let (mut server, mut answer, _) = first_fill_answer();
+    let step = answer.steps.iter_mut().find(|p| p.index > 1).unwrap();
+    step.before.as_mut().unwrap().blocks.truncate(3);
+    assert!(verify_without_panic(&mut server, &answer).is_err());
+    let (mut server, mut answer, _) = first_fill_answer();
+    let reads0 = answer.steps.iter().find(|p| p.index > 1).unwrap().reads[0].clone();
+    let step = answer.steps.iter_mut().find(|p| p.index > 1).unwrap();
+    step.before = Some(LeafOpening { side: TreeSide::New, ..reads0 });
+    assert!(verify_without_panic(&mut server, &answer).is_err());
 }

@@ -11,7 +11,7 @@ use crate::merkle::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
-use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, absorb_challenge, plan_step_core, round_key, state_after_write};
+use crate::{Arena, Block, NODE_LINES, Node, STATE_BYTES, Seed, State, StepKind, absorb_challenge, plan_step_core, round_key};
 
 const ARENA_TREE_BASE: usize = 4;
 
@@ -97,13 +97,23 @@ pub fn window_offset(addr: u64, plan: &RoundPlan, block_count: u64) -> u64 {
 }
 
 pub fn written_before(addr: u64, step: u32, plan: &RoundPlan, block_count: u64) -> bool {
-    window_offset(addr, plan, block_count) < step as u64
+    window_offset(addr, plan, block_count) < step as u64 * plan.kind.lines()
+}
+
+pub fn window_blocks(plan: &RoundPlan) -> u64 {
+    plan.steps as u64 * plan.kind.lines()
+}
+
+pub fn lines_to_node(lines: &[Block]) -> Node {
+    let mut node = [[0u8; crate::BLOCK_BYTES]; NODE_LINES];
+    node[..lines.len()].copy_from_slice(lines);
+    node
 }
 
 pub fn write_window(plan: &RoundPlan, block_count: u64) -> BlockWindow {
     BlockWindow {
         start: plan.kind.window_start() % block_count,
-        len: plan.steps as u64,
+        len: window_blocks(plan),
         block_count,
     }
 }
@@ -111,7 +121,7 @@ pub fn write_window(plan: &RoundPlan, block_count: u64) -> BlockWindow {
 pub fn written_leaves(plan: &RoundPlan, block_count: u64) -> Vec<u64> {
     let leaf = LEAF_BLOCKS as u64;
     let start = plan.kind.window_start() % block_count;
-    let stop = start + (plan.steps as u64).min(block_count);
+    let stop = start + window_blocks(plan).min(block_count);
     if stop <= block_count {
         (start / leaf..stop.div_ceil(leaf)).collect()
     } else {
@@ -127,7 +137,7 @@ fn add_claim(map: &mut BTreeMap<u64, Hash>, index: u64, hash: Hash) -> bool {
 }
 
 fn claim_opening(claims: &mut Claims, opening: &LeafOpening) -> bool {
-    if opening.blocks.len() != LEAF_BLOCKS {
+    if opening.blocks.len() != LEAF_BLOCKS || opening.leaf >= crate::merkle::MAX_LEAF_INDEX {
         return false;
     }
     let hash = hash_leaf(opening.leaf, &opening.blocks);
@@ -248,23 +258,25 @@ impl Client {
         self.start_state = absorb_challenge(&self.state, challenge);
         self.key = round_key(challenge);
         self.old_blocks.clear();
-        self.old_blocks.reserve(plan.steps as usize);
+        self.old_blocks.reserve(window_blocks(plan) as usize);
         let block_count = self.block_count();
         let mut state = self.start_state;
         for j in 0..plan.steps {
             let arena = &self.arena;
-            let (w, old, new) = plan_step_core(
+            let written = plan_step_core(
                 &plan.kind,
                 j,
                 &mut state,
                 block_count,
                 self.key,
-                |a| Some(&arena.blocks()[a as usize]),
-                |w| Some(arena.blocks()[w as usize]),
+                |a, len| Some(&arena.blocks()[a as usize..a as usize + len]),
+                |w, len| Some(lines_to_node(&arena.blocks()[w as usize..w as usize + len])),
             )
             .unwrap();
-            self.arena.set_block(w, new);
-            self.old_blocks.push(old);
+            for (k, line) in written.new_lines().iter().enumerate() {
+                self.arena.set_block(written.addr + k as u64, *line);
+            }
+            self.old_blocks.extend_from_slice(written.old_lines());
         }
         self.state = state;
     }
@@ -280,20 +292,24 @@ impl Client {
         commitment
     }
 
-    fn start_value(&self, addr: u64) -> &Block {
-        let offset = window_offset(addr, &self.plan, self.block_count());
-        if offset < self.plan.steps as u64 {
-            &self.old_blocks[offset as usize]
+    fn start_lines(&self, addr: u64, len: usize) -> &[Block] {
+        let offset = window_offset(addr, &self.plan, self.block_count()) as usize;
+        if offset < self.old_blocks.len() {
+            &self.old_blocks[offset..offset + len]
         } else {
-            &self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize..addr as usize + len]
         }
     }
 
-    fn value_at(&self, addr: u64, step: u32) -> &Block {
+    fn start_value(&self, addr: u64) -> &Block {
+        &self.start_lines(addr, 1)[0]
+    }
+
+    fn lines_at(&self, addr: u64, len: usize, step: u32) -> &[Block] {
         if written_before(addr, step, &self.plan, self.block_count()) {
-            &self.arena.blocks()[addr as usize]
+            &self.arena.blocks()[addr as usize..addr as usize + len]
         } else {
-            self.start_value(addr)
+            self.start_lines(addr, len)
         }
     }
 
@@ -325,10 +341,11 @@ impl Client {
     fn prove_step(&self, j: u32) -> StepProof {
         let block_count = self.block_count();
         let w = self.plan.kind.write_position(j, block_count);
+        let lines = self.plan.kind.lines() as usize;
         let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, block_count)) };
         let mut state = match previous {
             None => self.start_state,
-            Some(p) => state_after_write(&self.arena.blocks()[p as usize]),
+            Some(p) => self.plan.kind.state_after(&self.arena.blocks()[p as usize..p as usize + lines]).unwrap(),
         };
         let mut addrs = Vec::with_capacity(self.plan.kind.reads_at(j) as usize);
         plan_step_core(
@@ -337,11 +354,11 @@ impl Client {
             &mut state,
             block_count,
             self.key,
-            |a| {
+            |a, len| {
                 addrs.push(a);
-                Some(self.value_at(a, j))
+                Some(self.lines_at(a, len, j))
             },
-            |w| Some(*self.value_at(w, j)),
+            |w, len| Some(lines_to_node(self.lines_at(w, len, j))),
         );
         StepProof {
             index: j,
@@ -432,7 +449,7 @@ impl ServerSession {
         if sweep.chunk_steps == 0 || session_steps == 0 {
             return Err("round sizes must be positive".to_string());
         }
-        if session_steps as u64 > block_count || sweep.chunk_steps as u64 > block_count {
+        if session_steps as u64 > block_count || sweep.chunk_steps as u64 > block_count / NODE_LINES as u64 {
             return Err("a round may not write more blocks than the arena holds".to_string());
         }
         if session_reads == 0 || session_reads > MAX_SESSION_READS {
@@ -477,10 +494,11 @@ impl ServerSession {
 
     fn plan_for_round(&self, round: u64) -> RoundPlan {
         let chunk = self.sweep.chunk_steps as u64;
-        let chunks_per_pass = self.block_count.div_ceil(chunk);
+        let nodes = self.block_count / NODE_LINES as u64;
+        let chunks_per_pass = nodes.div_ceil(chunk);
         let sweep_round = |start: u64, refs: u32| RoundPlan {
             kind: StepKind::Sweep { refs, start },
-            steps: chunk.min(self.block_count - start) as u32,
+            steps: chunk.min(nodes - start) as u32,
         };
         if round < chunks_per_pass {
             sweep_round(round * chunk, self.sweep.first_refs)
@@ -537,23 +555,30 @@ impl ServerSession {
         checks
     }
 
-    fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<&Block> {
-        if opening.side != side || opening.leaf != addr / LEAF_BLOCKS as u64 || opening.blocks.len() != LEAF_BLOCKS {
+    fn open_lines(opening: &LeafOpening, side: TreeSide, addr: u64, len: usize) -> Option<&[Block]> {
+        let first = (addr % LEAF_BLOCKS as u64) as usize;
+        if opening.side != side
+            || opening.leaf != addr / LEAF_BLOCKS as u64
+            || opening.blocks.len() != LEAF_BLOCKS
+            || len == 0
+            || first + len > LEAF_BLOCKS
+        {
             return None;
         }
-        Some(&opening.blocks[(addr % LEAF_BLOCKS as u64) as usize])
+        Some(&opening.blocks[first..first + len])
     }
 
     fn verify_step(&self, plan: &RoundPlan, proof: &StepProof, commitment: &Commitment) -> Result<(), String> {
         let j = proof.index;
         let n = self.block_count;
         let w = plan.kind.write_position(j, n);
+        let lines = plan.kind.lines() as usize;
         let mut state = match (&proof.before, j) {
             (None, 0) => self.start_state,
             (Some(before), j) if j > 0 => {
                 let previous = plan.kind.write_position(j - 1, n);
-                let block = Self::open_block(before, TreeSide::New, previous).ok_or(format!("step {j}: bad previous block"))?;
-                state_after_write(block)
+                let written = Self::open_lines(before, TreeSide::New, previous, lines).ok_or(format!("step {j}: bad previous block"))?;
+                plan.kind.state_after(written).ok_or(format!("step {j}: bad previous block"))?
             }
             _ => return Err(format!("step {j}: bad previous state")),
         };
@@ -568,13 +593,13 @@ impl ServerSession {
             &mut state,
             n,
             self.key,
-            |a| reads.next().and_then(|o| Self::open_block(o, side_for(a), a)),
-            |addr| Self::open_block(&proof.old, TreeSide::Old, addr).copied(),
+            |a, len| reads.next().and_then(|o| Self::open_lines(o, side_for(a), a, len)),
+            |addr, len| Self::open_lines(&proof.old, TreeSide::Old, addr, len).map(lines_to_node),
         );
-        let Some((written, _, new)) = result else {
+        let Some(written) = result else {
             return Err(format!("step {j}: bad read or old value"));
         };
-        if written != w || Self::open_block(&proof.after, TreeSide::New, w) != Some(&new) {
+        if written.addr != w || Self::open_lines(&proof.after, TreeSide::New, w, written.len) != Some(written.new_lines()) {
             return Err(format!("step {j}: written block not in new arena root"));
         }
         if j + 1 == plan.steps && state != commitment.final_state {

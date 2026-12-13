@@ -3,9 +3,9 @@ use std::collections::{BTreeSet, HashSet};
 use crate::hold::{HoldParams, mini_absorb, mini_key, tag_key, tag_of};
 use crate::merkle::{Hash, LEAF_BLOCKS, multiproof_reaches_root, window_roots};
 use crate::pipeline::ToClient;
-use crate::protocol::{Answer, Commitment, LeafOpening, RoundPlan, StepProof, TreeSide, collect_claims, write_window, written_before};
+use crate::protocol::{Answer, Commitment, LeafOpening, RoundPlan, StepProof, TreeSide, collect_claims, lines_to_node, write_window, written_before};
 use crate::wire::HoldStatus;
-use crate::{Block, Seed, State, plan_step_core, state_after_write};
+use crate::{Block, Seed, State, Written, plan_step_core, state_after_write};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoldConfig {
@@ -114,10 +114,10 @@ impl HoldVerifier {
             &mut state,
             block_count,
             mini_key(challenge, mini),
-            |a| reads.next().and_then(|o| open_block(o, side_for(a), a)),
-            |addr| open_block(&proof.old, TreeSide::Old, addr).copied(),
+            |a, _| reads.next().and_then(|o| open_block(o, side_for(a), a)).map(std::slice::from_ref),
+            |addr, _| open_block(&proof.old, TreeSide::Old, addr).map(|b| lines_to_node(std::slice::from_ref(b))),
         );
-        let Some((written, _, new)) = result else {
+        let Some(Written { addr: written, new: [new, ..], .. }) = result else {
             return Err(format!("step {j}: bad read or old value"));
         };
         if written != w || open_block(&proof.after, TreeSide::New, w) != Some(&new) {

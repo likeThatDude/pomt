@@ -4,7 +4,7 @@ use crate::merkle::{
     ArenaLeaves, HashTree, Hash, LEAF_BLOCKS, Overlay, collect_multiproof, collect_window_proof, hash_leaf,
 };
 use crate::protocol::{
-    Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, window_offset,
+    Answer, Client, Commitment, LeafOpening, lines_to_node, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, window_offset,
     write_window, written_before, written_leaves,
 };
 use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, plan_step_core, state_after_write};
@@ -172,18 +172,20 @@ impl HoldClient {
         let first = position as u32 * params.mini_steps;
         for j in first..first + params.mini_steps {
             let arena = &self.arena;
-            let (w, old, new) = plan_step_core(
+            let written = plan_step_core(
                 &work.plan.kind,
                 j,
                 &mut state,
                 block_count,
                 key,
-                |a| Some(&arena.blocks()[a as usize]),
-                |w| Some(arena.blocks()[w as usize]),
+                |a, len| Some(&arena.blocks()[a as usize..a as usize + len]),
+                |w, len| Some(lines_to_node(&arena.blocks()[w as usize..w as usize + len])),
             )
             .ok_or("step failed")?;
-            self.arena.set_block(w, new);
-            work.old_blocks.push(old);
+            for (k, line) in written.new_lines().iter().enumerate() {
+                self.arena.set_block(written.addr + k as u64, *line);
+            }
+            work.old_blocks.extend_from_slice(written.old_lines());
         }
         self.state = state;
         let last = work.plan.kind.write_position(first + params.mini_steps - 1, block_count);
@@ -277,11 +279,11 @@ impl HoldClient {
                 &mut state,
                 block_count,
                 committed.keys[position],
-                |a| {
+                |a, _| {
                     addrs.push(a);
-                    Some(at(a, j))
+                    Some(std::slice::from_ref(at(a, j)))
                 },
-                |w| Some(*at(w, j)),
+                |w, _| Some(lines_to_node(std::slice::from_ref(at(w, j)))),
             );
             proofs.push(StepProof {
                 index: j,
