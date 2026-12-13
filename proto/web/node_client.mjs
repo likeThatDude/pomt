@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 const url = process.argv[2] ?? "ws://127.0.0.1:8080/ws";
 const sendDelayMs = Number(process.argv[3] ?? 0);
 const bytes = await readFile(new URL(process.argv[4] ?? "./proto.wasm", import.meta.url));
-const { instance } = await WebAssembly.instantiate(bytes, { env: { host_now_ms: () => performance.now() } });
+const { instance } = await WebAssembly.instantiate(bytes, { env: { host_now_ms: () => performance.now(), host_hash_groups: () => 0 } });
 const api = instance.exports;
 const ws = new WebSocket(url);
 ws.binaryType = "arraybuffer";
