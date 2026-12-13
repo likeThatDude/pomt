@@ -129,7 +129,7 @@ fn plans(block_count: u64) -> Vec<RoundPlan> {
 
 #[test]
 fn threaded_hashing_is_bit_exact_with_the_single_thread_path() {
-    for block_count in [1u64 << 14, (1 << 14) + 512 * 3] {
+    for block_count in [1u64 << 14, (1 << 14) + 2048 * 3] {
         let plans = plans(block_count);
         let (reference, _) = transcript(block_count, &plans, Policy::Sync);
         for policy in [Policy::All, Policy::None, Policy::Every(3), Policy::WrongEpoch, Policy::Twice, Policy::Corrupt] {

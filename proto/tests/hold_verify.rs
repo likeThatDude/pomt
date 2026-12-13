@@ -7,6 +7,7 @@ use proto::pipeline::ToClient;
 use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, write_window, written_before};
 use proto::{Block, Seed, State, fill_arena, plan_step_core};
 use proto::protocol::lines_to_node;
+use proto::wire::{ClientMessage, decode_client, encode_client};
 
 const LOG_BLOCKS: u32 = 13;
 const BC: u64 = 1 << LOG_BLOCKS;
@@ -685,4 +686,47 @@ fn block_changed_inside_a_mini_round_after_its_tag_is_rejected() {
         },
     );
     assert_rejected(r, "macro-round 0: mini-round roots do not match the new window");
+}
+
+fn params(block_count: u64, mini_steps: u32, macro_steps: u32) -> HoldParams {
+    HoldParams { block_count, reads: 8, mini_steps, macro_steps }
+}
+
+#[test]
+fn block_count_not_a_multiple_of_macro_steps_is_rejected() {
+    for block_count in [300u64 << 14, (256 << 14) + 4096] {
+        assert_eq!(params(block_count, 4096, 131_072).validate(), Err("block count must be a multiple of macro steps".to_string()), "{block_count} blocks");
+    }
+}
+
+#[test]
+fn block_count_a_multiple_of_macro_steps_is_accepted() {
+    for megabytes in [64u64, 128, 256, 264, 512] {
+        assert_eq!(params(megabytes << 14, 4096, 131_072).validate(), Ok(()), "{megabytes} MB");
+    }
+}
+
+#[test]
+fn more_mini_rounds_per_macro_round_than_a_message_carries_are_rejected() {
+    for (block_count, mini_steps, macro_steps) in [(2056u64, 4u32, 1028u32), (1 << 20, 256, 131_072)] {
+        let e = params(block_count, mini_steps, macro_steps).validate().expect_err("accepted");
+        assert!(e.contains("mini-rounds per macro-round fit in a message"), "{macro_steps}/{mini_steps}: {e}");
+    }
+    assert_eq!(params(2048, 4, 1024).validate(), Ok(()));
+}
+
+#[test]
+fn honest_session_with_256_mini_rounds_per_macro_round_is_accepted_through_the_wire() {
+    let cfg = HoldConfig { mini_steps: 4, macro_steps: 1024, ..config() };
+    let p = cfg.params(BC);
+    let (mut run, mut real) = start(Reads::Honest, cfg);
+    let through_wire = |t: &Trace, c: &[u32]| {
+        let mut answer = honest_answer(t, c);
+        answer.window.minis = (0..256).map(|pos| mini_root(&p, &t.new, 0, pos)).collect();
+        match decode_client(&encode_client(&ClientMessage::MacroAnswer { index: 0, answer })) {
+            Ok(ClientMessage::MacroAnswer { answer, .. }) => answer,
+            other => panic!("answer did not survive the wire: {:?}", other.err()),
+        }
+    };
+    play_macro0(&mut run, Some(&mut real), honest_commit, through_wire).unwrap();
 }

@@ -66,6 +66,12 @@ impl HoldParams {
         if 2 * self.macro_steps as u64 > self.block_count {
             return Err("two consecutive macro windows must not overlap".to_string());
         }
+        if self.block_count % self.macro_steps as u64 != 0 {
+            return Err("block count must be a multiple of macro steps".to_string());
+        }
+        if self.minis_per_macro() > crate::wire::MAX_WINDOW_HASHES as u64 {
+            return Err(format!("at most {} mini-rounds per macro-round fit in a message", crate::wire::MAX_WINDOW_HASHES));
+        }
         let leaves = self.mini_steps as u64 / leaf;
         if self.mini_steps as u64 % leaf != 0 || !leaves.is_power_of_two() || self.block_count % self.mini_steps as u64 != 0 {
             return Err("mini-round must write a whole subtree: 4 x 2^k steps dividing the block count".to_string());

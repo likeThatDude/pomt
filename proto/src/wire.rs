@@ -8,7 +8,7 @@ const LEGACY_VERSION: u32 = 1;
 const MAX_CHECKS: usize = 256;
 const MAX_LEAF_BLOCKS: usize = 4;
 const MAX_PROOF_HASHES: usize = 1 << 17;
-const MAX_WINDOW_HASHES: usize = 256;
+pub const MAX_WINDOW_HASHES: usize = 256;
 const MAX_EDGE_LEAVES: usize = 2;
 const MAX_TEXT: usize = 1024;
 
