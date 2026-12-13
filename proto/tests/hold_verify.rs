@@ -57,6 +57,7 @@ struct Sim {
     tag_key: Seed,
     mode: Reads,
     trace: Option<Trace>,
+    tag_root: Option<Box<dyn Fn(u64, Hash) -> Hash>>,
 }
 
 impl Sim {
@@ -124,7 +125,9 @@ impl Sim {
             trace.new = self.arena.clone();
             trace.final_state = self.state;
         }
-        tag_of_root(&self.tag_key, mini, &mini_root(&p, &self.arena, mini / per, position))
+        let root = mini_root(&p, &self.arena, mini / per, position);
+        let root = self.tag_root.as_ref().map_or(root, |forge| forge(mini, root));
+        tag_of_root(&self.tag_key, mini, &root)
     }
 }
 
@@ -229,6 +232,7 @@ fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
         tag_key: tag_key(&SEED),
         mode,
         trace: None,
+        tag_root: None,
     };
     (Run { server, sim, now: 0.0, fresh, inbox }, real)
 }
@@ -565,4 +569,120 @@ fn every_macro_round_gets_the_configured_number_of_distinct_checks() {
     let per = cfg.macro_steps / cfg.mini_steps;
     let inner = checks.iter().filter(|&&j| j != 0 && (j + 1) % cfg.mini_steps != 0).count();
     assert!(inner >= cfg.random_checks - 1, "random checks missing: {checks:?} ({per} mini-rounds)");
+}
+
+fn invented_root(mini: u64) -> Hash {
+    *blake3::hash(&[b"invented".as_slice(), &mini.to_le_bytes()].concat()).as_bytes()
+}
+
+fn mini_roots_of(blocks: &[Block]) -> Vec<Hash> {
+    let params = config().params(BC);
+    (0..params.minis_per_macro()).map(|pos| mini_root(&params, blocks, 0, pos)).collect()
+}
+
+fn answer_with_roots(t: &Trace, checks: &[u32], roots: Vec<Hash>) -> Answer {
+    let mut answer = honest_answer(t, checks);
+    answer.window.minis = roots;
+    answer
+}
+
+fn verdict_with_tag_roots(
+    tag_root: impl Fn(u64, Hash) -> Hash + 'static,
+    commit: impl FnOnce(&Trace) -> Commitment,
+    answer: impl FnOnce(&Trace, &[u32]) -> Answer,
+) -> Result<(), String> {
+    let (mut run, _) = start(Reads::Honest, config());
+    run.sim.tag_root = Some(Box::new(tag_root));
+    play_macro0(&mut run, None, commit, answer)
+}
+
+#[test]
+fn tags_of_invented_roots_answered_with_those_roots_are_rejected_by_the_window() {
+    let r = verdict_with_tag_roots(
+        |mini, _| invented_root(mini),
+        honest_commit,
+        |t, c| answer_with_roots(t, c, (0..8).map(invented_root).collect()),
+    );
+    assert_rejected(r, "macro-round 0: mini-round roots do not match the new window");
+}
+
+#[test]
+fn tags_of_invented_roots_answered_with_the_real_roots_are_rejected() {
+    let r = verdict_with_tag_roots(|mini, _| invented_root(mini), honest_commit, honest_answer);
+    assert_rejected(r, "macro-round 0: mini-round 0: tag does not match the mini-round subtree");
+}
+
+#[test]
+fn answer_missing_one_mini_round_root_is_rejected() {
+    let r = verdict(Reads::Honest, honest_commit, |t, c| {
+        let mut roots = mini_roots_of(&t.new);
+        roots.pop();
+        answer_with_roots(t, c, roots)
+    });
+    assert_rejected(r, "macro-round 0: wrong number of mini-round roots");
+}
+
+#[test]
+fn answer_with_one_extra_mini_round_root_is_rejected() {
+    let r = verdict(Reads::Honest, honest_commit, |t, c| {
+        let mut roots = mini_roots_of(&t.new);
+        roots.push(roots[0]);
+        answer_with_roots(t, c, roots)
+    });
+    assert_rejected(r, "macro-round 0: wrong number of mini-round roots");
+}
+
+#[test]
+fn answer_with_two_mini_round_roots_swapped_is_rejected() {
+    let r = verdict(Reads::Honest, honest_commit, |t, c| {
+        let mut roots = mini_roots_of(&t.new);
+        roots.swap(2, 5);
+        answer_with_roots(t, c, roots)
+    });
+    assert_rejected(r, "macro-round 0: mini-round 2: tag does not match the mini-round subtree");
+}
+
+#[test]
+fn tags_of_swapped_real_roots_are_rejected_by_the_window() {
+    let mut real = Vec::new();
+    verdict(Reads::Honest, honest_commit, |t, c| {
+        real = mini_roots_of(&t.new);
+        honest_answer(t, c)
+    })
+    .unwrap();
+    let mut swapped = real.clone();
+    swapped.swap(2, 5);
+    let tagged = swapped.clone();
+    let r = verdict_with_tag_roots(
+        move |mini, _| tagged[mini as usize],
+        honest_commit,
+        |t, c| {
+            assert_eq!(mini_roots_of(&t.new), real, "second run differs from the first");
+            answer_with_roots(t, c, swapped)
+        },
+    );
+    assert_rejected(r, "macro-round 0: mini-round roots do not match the new window");
+}
+
+fn middle_of_mini_round_changed(t: &Trace) -> Vec<Block> {
+    let mini_steps = config().mini_steps;
+    let mut changed = t.new.clone();
+    let w = t.plan.kind.write_position(3 * mini_steps + mini_steps / 2, BC) as usize;
+    changed[w][0] ^= 1;
+    changed
+}
+
+#[test]
+fn block_changed_inside_a_mini_round_after_its_tag_is_rejected() {
+    let r = verdict(
+        Reads::Honest,
+        |t| Commitment { final_state: t.final_state, arena_root: tree(&middle_of_mini_round_changed(t)).root() },
+        |t, c| {
+            let changed = middle_of_mini_round_changed(t);
+            let mut answer = build_answer(t, c, &Forge { commit_new: &changed, open_new: &changed, window_old_from_commit: false });
+            answer.window.minis = mini_roots_of(&t.new);
+            answer
+        },
+    );
+    assert_rejected(r, "macro-round 0: mini-round roots do not match the new window");
 }
