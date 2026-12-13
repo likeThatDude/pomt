@@ -263,6 +263,8 @@ fn honest_client_without_delay_is_accepted_without_fee() {
     assert!(matches!(outcome, Some(Ok(_))), "{outcome:?}");
     assert_eq!(h.hold().fee(), 0.0);
     assert!(h.now - h.hold().hold_start() >= 1500.0);
+    let per = (config().hold.macro_steps / config().hold.mini_steps) as u64;
+    assert_eq!(h.hold().released(), h.hold().verified_macros() * per, "challenges released beyond the needed time");
 }
 
 fn lte(one_way: f64) -> NetModel {
@@ -741,4 +743,208 @@ fn late_tag_is_rejected_by_the_hold_server_itself_without_a_tick() {
     let reply = hold.on_tag(0, garbage(0), settings.hold.hard_ms + 1.0, &mut fresh);
     assert!(matches!(reply.as_slice(), [ToClient::Done { accepted: false, .. }]));
     assert_eq!(hold.outcome(), Some(&Err("mini-round 0: tag 3001 ms after release".to_string())));
+}
+
+fn tag_everything_and_withhold_commits(h: &mut H, until: f64) -> Vec<ClientMessage> {
+    let mut withheld = Vec::new();
+    loop {
+        if let Some(message) = h.inbox.pop_front() {
+            let ToClient::Mini { index, challenge, .. } = message else { return withheld };
+            h.now += 1.0;
+            for m in honest_mini(h, index, &challenge) {
+                if matches!(m, ClientMessage::MacroCommit { .. }) {
+                    withheld.push(m);
+                } else {
+                    h.send(m);
+                }
+            }
+            continue;
+        }
+        let wake = h.s.next_wakeup().unwrap();
+        if wake >= until || h.over() {
+            return withheld;
+        }
+        h.advance(wake);
+    }
+}
+
+fn sleep_with_withheld_commit(sleep_ms: f64, seed: u64) -> (H, f64, f64) {
+    let mut cfg = config();
+    cfg.hold.max_unverified_macros = 1;
+    let mut h = H::new(cfg, seed);
+    h.finish_fill();
+    let wake_at = h.hold().hold_start() + sleep_ms;
+    let withheld = tag_everything_and_withhold_commits(&mut h, wake_at);
+    assert_eq!(h.hold().tags_received(), h.hold().released(), "attacker left a challenge untagged");
+    let credited = h.hold().credited_ms(wake_at);
+    let overdue = h.hold().overdue_ms(wake_at);
+    if !h.over() {
+        h.advance(wake_at);
+        for m in withheld {
+            h.send(m);
+        }
+        let _ = honest_play(&mut h);
+    }
+    (h, credited, overdue)
+}
+
+#[test]
+fn attacker_who_stops_committing_and_sleeps_gets_no_credit_for_the_sleep() {
+    let (h, credited, overdue) = sleep_with_withheld_commit(1600.0, 21);
+    assert!(credited < 200.0, "credited {credited} ms while sleeping");
+    assert!(overdue > 1000.0, "overdue {overdue} ms after sleeping 1600 ms with all released challenges tagged");
+    if h.s.accepted() {
+        assert!(h.now - h.hold().hold_start() >= 1500.0 + 1400.0, "accepted after {} ms", h.now - h.hold().hold_start());
+    }
+}
+
+#[test]
+fn macro_commitment_later_than_the_hard_limit_after_its_last_mini_round_fails() {
+    let (h, _, _) = sleep_with_withheld_commit(3200.0, 22);
+    assert!(rejected_with(&h.outcome(), "macro-round 0: commitment deadline missed"), "{:?}", h.outcome());
+}
+
+#[test]
+fn acceptance_counts_only_time_covered_by_verified_macro_rounds() {
+    let mut h = H::new(config(), 23);
+    h.finish_fill();
+    let start = h.hold().hold_start();
+    let mut faking = false;
+    let mut held_answer: Option<ClientMessage> = None;
+    let mut guard = 0;
+    while !h.over() {
+        guard += 1;
+        assert!(guard < 100_000, "runaway");
+        if let Some(message) = h.inbox.pop_front() {
+            match message {
+                ToClient::Mini { index, challenge, .. } => {
+                    let out = if faking { vec![ClientMessage::Tag { index, tag: garbage(index) }] } else { honest_mini(&mut h, index, &challenge) };
+                    h.now += 1.0;
+                    for m in out {
+                        h.send(m);
+                    }
+                }
+                ToClient::MacroChecks { index, steps } => {
+                    let answer = ClientMessage::MacroAnswer {
+                        index: index as u32,
+                        answer: h.client().answer(index, &steps).unwrap(),
+                    };
+                    if !faking && h.now - start >= 400.0 {
+                        faking = true;
+                        held_answer = Some(answer);
+                        continue;
+                    }
+                    h.send(answer);
+                    let c = h.client();
+                    if c.macro_complete() {
+                        let m = commit_message(c);
+                        h.send(m);
+                    }
+                }
+                ToClient::Done { .. } => break,
+                _ => panic!("fill message during hold"),
+            }
+            continue;
+        }
+        let wake = h.s.next_wakeup().unwrap();
+        let send_at = start + 1510.0;
+        if held_answer.is_some() && wake > send_at {
+            h.advance(send_at);
+            let answer = held_answer.take().unwrap();
+            h.send(answer);
+            continue;
+        }
+        h.advance(wake);
+    }
+    assert!(!h.s.accepted(), "accepted with unverified tags: {:?}", h.outcome());
+}
+
+#[test]
+fn running_overdue_of_an_outstanding_late_tag_counts_before_it_arrives() {
+    let mut h = H::new(config(), 24);
+    h.finish_fill();
+    let mut growth = None;
+    let _ = play(
+        &mut h,
+        3.0,
+        &mut |h, index, challenge| {
+            if index == 30 && growth.is_none() {
+                let hold = h.hold();
+                let late = hold.nominal_release(30) + hold.window_ms() + 300.0;
+                growth = Some(hold.overdue_ms(late) - hold.overdue_ms(h.now));
+            }
+            Act::Send(honest_mini(h, index, challenge))
+        },
+        &mut |_, _, _| Act::Honest,
+    );
+    let growth = growth.unwrap();
+    assert!(growth >= 299.0, "overdue grew by {growth} ms while mini-round 30 was 300 ms past its window");
+}
+
+#[test]
+fn late_macro_commitment_is_rejected_by_the_hold_server_itself_without_a_tick() {
+    let settings = config();
+    let per = (settings.hold.macro_steps / settings.hold.mini_steps) as u64;
+    let mut fresh = challenge_source(25);
+    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 32], [2u8; 32], [3u8; 64], 0.0);
+    for index in 0..per {
+        let now = index as f64 * settings.hold.period_ms;
+        hold.release_due(now, &mut fresh);
+        hold.on_tag(index, garbage(index), now + 1.0, &mut fresh);
+    }
+    assert!(hold.outcome().is_none());
+    let late = (per - 1) as f64 * settings.hold.period_ms + settings.hold.hard_ms + 1.0;
+    let reply = hold.on_commit(0, proto::protocol::Commitment { final_state: [0u8; 64], arena_root: [0u8; 32] }, late, &mut fresh);
+    assert!(matches!(reply.as_slice(), [ToClient::Done { accepted: false, .. }]));
+    assert_eq!(hold.outcome(), Some(&Err("macro-round 0: commitment deadline missed".to_string())));
+}
+
+#[test]
+fn honest_client_whose_last_answer_comes_before_the_hold_time_is_accepted_by_the_timer() {
+    for (hold_ms, seed) in [(1513.7, 26), (1519.9, 27), (2077.7, 28)] {
+        let mut cfg = config();
+        cfg.hold.hold_ms = hold_ms;
+        let mut h = H::new(cfg, seed);
+        h.now = 1234.5678 * seed as f64 + 0.1;
+        h.finish_fill();
+        let mut last_answer_at = 0.0;
+        let outcome = play(&mut h, 3.0, &mut |_, _, _| Act::Honest, &mut |h, _, _| {
+            last_answer_at = h.now;
+            Act::Honest
+        });
+        assert!(matches!(outcome, Some(Ok(_))), "hold {hold_ms}: {outcome:?}");
+        let start = h.hold().hold_start();
+        assert!(last_answer_at - start < hold_ms, "hold {hold_ms}: the last answer came after the hold time");
+        assert!((h.now - start - hold_ms).abs() < 0.01, "hold {hold_ms}: accepted after {} ms", h.now - start);
+    }
+}
+
+#[test]
+fn client_that_never_commits_fails_at_the_commitment_deadline_not_at_the_stretch_limit() {
+    let mut h = H::new(config(), 29);
+    h.finish_fill();
+    let per = (config().hold.macro_steps / config().hold.mini_steps) as u64;
+    let _ = tag_everything_and_withhold_commits(&mut h, f64::INFINITY);
+    assert!(rejected_with(&h.outcome(), "macro-round 0: commitment deadline missed"), "{:?}", h.outcome());
+    let deadline = h.hold().nominal_release(per - 1) + config().hold.hard_ms;
+    assert!(h.now <= deadline + 1.0, "failed {} ms after the commitment deadline", h.now - deadline);
+}
+
+#[test]
+fn honest_client_is_accepted_in_the_reply_to_its_last_answer() {
+    let mut h = H::new(config(), 30);
+    h.finish_fill();
+    let mut accepted_on_answer = false;
+    let outcome = play(&mut h, 3.0, &mut |_, _, _| Act::Honest, &mut |h, index, steps| {
+        let answer = h.client().answer(index, &steps).unwrap();
+        h.send(ClientMessage::MacroAnswer { index: index as u32, answer });
+        if h.over() {
+            accepted_on_answer = h.s.accepted();
+            return Act::Send(Vec::new());
+        }
+        let c = h.client();
+        Act::Send(if c.macro_complete() { vec![commit_message(c)] } else { Vec::new() })
+    });
+    assert!(matches!(outcome, Some(Ok(_))), "{outcome:?}");
+    assert!(accepted_on_answer, "acceptance waited for a timer after the last answer");
 }

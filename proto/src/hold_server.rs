@@ -271,7 +271,7 @@ impl HoldServer {
 
     pub fn overdue_ms(&self, now: f64) -> f64 {
         let mut total = self.overdue_ms;
-        if self.next_tag < self.released {
+        if self.next_tag < self.released || self.blocked_by_client() {
             let start = (self.nominal_release(self.next_tag) + self.window_ms).max(self.last_tag_at);
             total += (now - start).max(0.0);
         }
@@ -279,7 +279,8 @@ impl HoldServer {
     }
 
     pub fn credited_ms(&self, now: f64) -> f64 {
-        (now - self.hold_start) - self.overdue_ms(now)
+        let verified_until = self.nominal_release(self.verified_macros * self.params.minis_per_macro());
+        (now.min(verified_until) - self.hold_start) - self.overdue_ms(now)
     }
 
     pub fn required_ms(&self) -> f64 {
@@ -294,9 +295,32 @@ impl HoldServer {
         mini / self.params.minis_per_macro()
     }
 
-    fn release_blocked(&self) -> bool {
+    fn blocked_by_client(&self) -> bool {
         self.released - self.next_tag >= self.config.max_in_flight
             || self.macro_of(self.released) > self.verified_macros + self.config.max_unverified_macros
+    }
+
+    fn enough_released(&self) -> bool {
+        self.released % self.params.minis_per_macro() == 0
+            && self.nominal_release(self.released) >= self.hold_start + self.required_ms() + self.overdue_ms
+    }
+
+    fn release_blocked(&self) -> bool {
+        self.blocked_by_client() || self.enough_released()
+    }
+
+    fn credited_at(&self) -> Option<f64> {
+        if self.pending_answer.is_some() || self.next_tag < self.released || self.blocked_by_client() {
+            return None;
+        }
+        let at = self.hold_start + self.required_ms() + self.overdue_ms;
+        let verified_until = self.nominal_release(self.verified_macros * self.params.minis_per_macro());
+        (at <= verified_until).then_some(at)
+    }
+
+    fn commit_deadline(&self) -> Option<f64> {
+        let last_mini = (self.next_commit + 1) * self.params.minis_per_macro() - 1;
+        (last_mini < self.released).then(|| self.nominal_release(last_mini) + self.config.hard_ms)
     }
 
     pub fn next_wakeup(&self) -> f64 {
@@ -309,6 +333,12 @@ impl HoldServer {
         }
         if let Some((_, deadline)) = self.pending_answer {
             at = at.min(deadline + WAKE_EPSILON_MS);
+        }
+        if let Some(deadline) = self.commit_deadline() {
+            at = at.min(deadline + WAKE_EPSILON_MS);
+        }
+        if let Some(credited_at) = self.credited_at() {
+            at = at.min(credited_at + WAKE_EPSILON_MS);
         }
         at
     }
@@ -380,10 +410,16 @@ impl HoldServer {
         if now > self.stretch_limit_at() {
             return self.fail(self.stretch_failure(now));
         }
+        if self.commit_deadline().is_some_and(|deadline| now > deadline) {
+            return self.fail(format!("macro-round {}: commitment deadline missed", self.next_commit));
+        }
         if let Some((index, deadline)) = self.pending_answer {
             if now > deadline {
                 return self.fail(format!("macro-round {index}: answer deadline missed"));
             }
+        }
+        if let Some(done) = self.accept_if_credited(now) {
+            return done;
         }
         self.release_due(now, fresh)
     }
@@ -469,6 +505,9 @@ impl HoldServer {
         if index != self.next_commit {
             return self.fail(format!("commitment for macro-round {index}, expected {}", self.next_commit));
         }
+        if self.commit_deadline().is_some_and(|deadline| now > deadline) {
+            return self.fail(format!("macro-round {index}: commitment deadline missed"));
+        }
         if self.pending_answer.is_some() {
             return self.fail("commitment before previous macro-round was answered".to_string());
         }
@@ -499,24 +538,28 @@ impl HoldServer {
             return self.fail(format!("macro-round {index}: {e}"));
         }
         self.verified_macros = index + 1;
-        if now > self.stretch_limit_at() {
-            return self.fail(self.stretch_failure(now));
-        }
-        if self.credited_ms(now) >= self.required_ms() {
-            let detail = format!(
-                "accepted after {} macro-rounds ({} mini-rounds), hold {:.1} s, window {:.0} ms, fee {:.1}%, overdue {:.0} ms, latency mean {:.0} max {:.0} ms",
-                index + 1,
-                self.next_tag,
-                (now - self.hold_start) / 1000.0,
-                self.window_ms,
-                100.0 * self.fee(),
-                self.overdue_ms(now),
-                self.mean_latency_ms(),
-                self.latency_max
-            );
-            self.outcome = Some(Ok(detail.clone()));
-            return vec![ToClient::Done { accepted: true, detail }];
+        if let Some(done) = self.accept_if_credited(now) {
+            return done;
         }
         self.release_due(now, fresh)
+    }
+
+    fn accept_if_credited(&mut self, now: f64) -> Option<Vec<ToClient>> {
+        if self.credited_ms(now) < self.required_ms() {
+            return None;
+        }
+        let detail = format!(
+            "accepted after {} macro-rounds ({} mini-rounds), hold {:.1} s, window {:.0} ms, fee {:.1}%, overdue {:.0} ms, latency mean {:.0} max {:.0} ms",
+            self.verified_macros,
+            self.next_tag,
+            (now - self.hold_start) / 1000.0,
+            self.window_ms,
+            100.0 * self.fee(),
+            self.overdue_ms(now),
+            self.mean_latency_ms(),
+            self.latency_max
+        );
+        self.outcome = Some(Ok(detail.clone()));
+        Some(vec![ToClient::Done { accepted: true, detail }])
     }
 }
