@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use axum_server::accept::NoDelayAcceptor;
 use axum_server::tls_rustls::RustlsAcceptor;
-use proto::StepKind;
-use proto::pipeline::{NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
+use proto::hold_server::HoldConfig;
+use proto::pipeline::{ClientOverrides, NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
 use proto::protocol::{SweepPlan, zero_arena_root};
 use proto::wire::{ClientMessage, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage, decode_client, encode_server};
 use tokio::sync::Semaphore;
@@ -26,17 +26,13 @@ use tower_http::set_header::SetResponseHeader;
 struct Config {
     bind: SocketAddr,
     block_count: u64,
-    session_reads: u32,
-    session_steps: u32,
     sweep: SweepPlan,
     checks: usize,
-    session_seconds: u64,
+    hold: HoldConfig,
     setup_seconds: u64,
-    session_step_ns: u64,
     sweep_step_ns: u64,
     slack_ms: u64,
     answer_ms: u64,
-    session_slowest_ns: u64,
     sweep_slowest_ns: u64,
     pace_percent: u64,
     pace_round_ms: u64,
@@ -58,6 +54,41 @@ fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+fn env_fraction(name: &str, default: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(default)
+}
+
+fn hold_config() -> HoldConfig {
+    let mini_steps = env_number("MINI_STEPS", 10_000) as u32;
+    let macro_steps = env_number("MACRO_STEPS", 200_000) as u32;
+    let pace = env_number("PACE_PERCENT", 130) as f64 / 100.0;
+    let slowest_ns = env_number("SESSION_SLOWEST_NS", 2250) as f64;
+    let overhead_ms = env_number("HOLD_OVERHEAD_MS", 80) as f64;
+    let minis_per_macro = (macro_steps / mini_steps.max(1)).max(1) as f64;
+    let period_ms = env_fraction("PERIOD_MS", pace * mini_steps as f64 * slowest_ns / 1e6 + overhead_ms / minis_per_macro);
+    let window_min_ms = env_number("WINDOW_MIN_MS", 100) as f64;
+    HoldConfig {
+        reads: 8,
+        macro_steps,
+        mini_steps,
+        random_checks: env_number("HOLD_RANDOM_CHECKS", 3) as usize,
+        boundary_checks: env_number("BOUNDARY_CHECKS", 4) as usize,
+        period_ms,
+        max_in_flight: env_number("MAX_IN_FLIGHT", 64),
+        max_unverified_macros: 3,
+        window_min_ms,
+        window_max_ms: env_number("WINDOW_MAX_MS", 300) as f64,
+        median_factor: 1.5,
+        warmup_tags: env_number("WARMUP_TAGS", 64),
+        fee_per_s: env_fraction("FEE", 1.0),
+        fee_base_ms: window_min_ms,
+        stretch_max: env_fraction("STRETCH_MAX", 2.0),
+        hard_ms: env_number("TAG_HARD_MS", 3000) as f64,
+        answer_ms: env_number("ANSWER_MS", 2000) as f64,
+        hold_ms: env_number("SESSION_SECONDS", 20) as f64 * 1000.0,
+    }
+}
+
 fn load_config() -> Config {
     let test_mode = std::env::var("TEST_MODE").is_ok_and(|v| v == "1");
     if !test_mode {
@@ -75,22 +106,18 @@ fn load_config() -> Config {
     Config {
         bind: format!("{}:{}", host, env_number("PORT", 8080)).parse().expect("bad BIND/PORT"),
         block_count,
-        session_reads: 8,
-        session_steps: env_number("SESSION_STEPS", 100_000) as u32,
         sweep: SweepPlan {
-            chunk_steps: (block_count / chunks) as u32,
+            chunk_steps: (block_count / 4 / chunks) as u32,
             first_refs: 8,
             second_refs: 4,
         },
         checks: env_number("CHECKS", 3) as usize,
-        session_seconds: env_number("SESSION_SECONDS", 30),
+        hold: hold_config(),
         setup_seconds: env_number("SETUP_SECONDS", 60),
-        session_step_ns: env_number("SESSION_STEP_NS", 3200),
-        sweep_step_ns: env_number("SWEEP_STEP_NS", 2000),
+        sweep_step_ns: env_number("SWEEP_STEP_NS", 8000),
         slack_ms: env_number("SLACK_MS", 300),
         answer_ms: env_number("ANSWER_MS", 2000),
-        session_slowest_ns: env_number("SESSION_SLOWEST_NS", 2250),
-        sweep_slowest_ns: env_number("SWEEP_SLOWEST_NS", 1200),
+        sweep_slowest_ns: env_number("SWEEP_SLOWEST_NS", 4800),
         pace_percent: env_number("PACE_PERCENT", 130),
         pace_round_ms: env_number("PACE_ROUND_MS", 250),
         pace_budget_ms: env_number("PACE_BUDGET_MS", 3000),
@@ -112,29 +139,32 @@ fn random_challenge() -> [u8; 32] {
     out
 }
 
-fn pipeline_config(config: &Config, block_count: u64) -> PipelineConfig {
-    PipelineConfig {
+fn pipeline_config(config: &Config, block_count: u64, overrides: &ClientOverrides) -> PipelineConfig {
+    let mut pipeline = PipelineConfig {
         block_count,
-        session_reads: config.session_reads,
-        session_steps: config.session_steps,
         sweep: SweepPlan {
-            chunk_steps: (block_count / config.fill_chunks) as u32,
+            chunk_steps: (block_count / 4 / config.fill_chunks) as u32,
             ..config.sweep
         },
         checks: config.checks,
         slack_ms: config.slack_ms as f64,
-        session_step_ns: config.session_step_ns as f64,
         sweep_step_ns: config.sweep_step_ns as f64,
         answer_ms: config.answer_ms as f64,
-        session_ms: config.session_seconds as f64 * 1000.0,
         schedule: Some(Schedule {
-            session_step_ns: config.session_slowest_ns as f64,
             sweep_step_ns: config.sweep_slowest_ns as f64,
             pace_factor: config.pace_percent as f64 / 100.0,
             round_ms: config.pace_round_ms as f64,
             budget_ms: config.pace_budget_ms as f64,
         }),
-    }
+        fill_round_ms: None,
+        hold: config.hold,
+    };
+    overrides.apply(&mut pipeline);
+    pipeline
+}
+
+fn round_ms_text(ms: Option<f64>) -> String {
+    ms.map_or("default".to_string(), |ms| format!("{ms:.0} ms"))
 }
 
 async fn send(socket: &mut WebSocket, message: &ServerMessage) -> Result<(), String> {
@@ -168,7 +198,6 @@ async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Option<(Clie
 
 struct RoundLog {
     round: u32,
-    kind: &'static str,
     steps: u32,
     sent_at: f64,
     deadline_ms: f64,
@@ -180,7 +209,6 @@ impl RoundLog {
     fn new(next: &NextRound, sent_at: f64) -> RoundLog {
         RoundLog {
             round: next.round,
-            kind: if matches!(next.plan.kind, StepKind::Session { .. }) { "session" } else { "fill" },
             steps: next.plan.steps,
             sent_at,
             deadline_ms: next.deadline_at - sent_at,
@@ -190,107 +218,143 @@ impl RoundLog {
     }
 }
 
-async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64) -> Result<String, String> {
-    let config = &app.config;
-    let mut machine = PipelineServer::new(pipeline_config(config, block_count), Box::new(random_challenge))?;
+async fn run_rounds(socket: &mut WebSocket, app: &App, id: u64, block_count: u64, overrides: ClientOverrides) -> Result<String, String> {
+    let pipeline = pipeline_config(&app.config, block_count, &overrides);
+    let mut machine = PipelineServer::new(pipeline, Box::new(random_challenge))?;
+    let hold = pipeline.hold;
     println!("[{id}] arena {} MB", block_count * 64 >> 20);
+    println!(
+        "[{id}] hold {:.0} s | fill round deadline {} | mini-round {} steps every {:.2} ms, macro-round {} steps | window {:.0}..{:.0} ms | fee {:.2}/s | stretch {:.2}x",
+        hold.hold_ms / 1000.0,
+        round_ms_text(pipeline.fill_round_ms),
+        hold.mini_steps,
+        hold.period_ms,
+        hold.macro_steps,
+        hold.window_min_ms,
+        hold.window_max_ms,
+        hold.fee_per_s,
+        hold.stretch_max
+    );
+    exchange(socket, app, id, block_count, &mut machine).await
+}
+
+async fn exchange(socket: &mut WebSocket, app: &App, id: u64, block_count: u64, machine: &mut PipelineServer) -> Result<String, String> {
+    let config = &app.config;
     send(
         socket,
         &ServerMessage::Hello {
             version: PROTOCOL_VERSION,
             seed: machine.seed(),
             block_count,
+            hold: machine.config().hold_shape(),
         },
     )
     .await?;
     let setup_started = Instant::now();
-    let (mut message, _) = receive(socket, Duration::from_secs(config.setup_seconds))
+    let first = receive(socket, Duration::from_secs(config.setup_seconds))
         .await
         .map_err(|e| format!("setup: {e}"))?
         .ok_or("setup: deadline missed")?;
     println!("[{id}] client ready after {:.2} s of setup", setup_started.elapsed().as_secs_f64());
     let started = Instant::now();
     let now = || started.elapsed().as_secs_f64() * 1000.0;
-    let mut upload_bytes = 0usize;
-    let mut fill_logged = false;
+    let mut upload_bytes = first.1;
+    let mut download_bytes = 0usize;
+    let mut hold_logged = false;
     let mut current: Option<RoundLog> = None;
     let mut upcoming: Option<RoundLog> = None;
-    let mut received_at = now();
-    let mut message_bytes = 0usize;
+    let mut macro_checks_sent_at = 0.0;
+    let mut incoming = Some((first.0, first.1, now()));
     loop {
-        let is_answer = matches!(message, ClientMessage::Answer { .. });
-        let handle_started = Instant::now();
-        let replies = machine.handle(message, received_at);
-        let handle_us = handle_started.elapsed().as_micros();
-        if is_answer && machine.outcome().is_none_or(Result::is_ok) {
-            if let Some(log) = current.take() {
-                println!(
-                    "[{id}] round {:3} {:<7} steps {:7} commit {:5.0} ms (deadline {:5.0} ms) answer {:4.0} ms {:4} KB verify {:4} us",
-                    log.round,
-                    log.kind,
-                    log.steps,
-                    log.commit_ms,
-                    log.deadline_ms,
-                    received_at - log.checks_sent_at,
-                    message_bytes / 1024,
-                    handle_us
-                );
+        let replies = match incoming.take() {
+            Some((message, bytes, received_at)) => {
+                let is_fill_answer = matches!(message, ClientMessage::Answer { .. });
+                let macro_answer = match &message {
+                    ClientMessage::MacroAnswer { index, .. } => Some(*index),
+                    _ => None,
+                };
+                let handle_started = Instant::now();
+                let replies = machine.handle(message, received_at);
+                let handle_us = handle_started.elapsed().as_micros();
+                let healthy = machine.outcome().is_none_or(Result::is_ok);
+                if is_fill_answer && healthy {
+                    if let Some(log) = current.take() {
+                        println!(
+                            "[{id}] round {:3} fill    steps {:7} commit {:5.0} ms (deadline {:5.0} ms) answer {:4.0} ms {:4} KB verify {:4} us",
+                            log.round,
+                            log.steps,
+                            log.commit_ms,
+                            log.deadline_ms,
+                            received_at - log.checks_sent_at,
+                            bytes / 1024,
+                            handle_us
+                        );
+                    }
+                    current = upcoming.take();
+                }
+                if let (Some(index), true, Some(hold)) = (macro_answer, healthy, machine.hold()) {
+                    println!(
+                        "[{id}] macro {index:3} answer {:4.0} ms {:4} KB verify {:5} us | tags {:5} window {:3.0} ms overdue {:5.0} ms fee {:4.1}% latency mean {:4.0} max {:4.0} ms",
+                        received_at - macro_checks_sent_at,
+                        bytes / 1024,
+                        handle_us,
+                        hold.tags_received(),
+                        hold.window_ms(),
+                        hold.overdue_ms(received_at),
+                        100.0 * hold.fee(),
+                        hold.mean_latency_ms(),
+                        hold.max_latency_ms()
+                    );
+                }
+                replies
             }
-            current = upcoming.take();
-        }
+            None => machine.tick(now()),
+        };
         for reply in &replies {
             let sent_at = now();
             match reply {
                 ToClient::Start(next) => current = Some(RoundLog::new(next, sent_at)),
                 ToClient::ChecksAndNext { next, .. } => {
                     if let Some(log) = current.as_mut() {
-                        log.commit_ms = received_at - log.sent_at;
+                        log.commit_ms = sent_at - log.sent_at;
                         log.checks_sent_at = sent_at;
                     }
                     upcoming = next.as_ref().map(|n| RoundLog::new(n, sent_at));
                 }
+                ToClient::MacroChecks { .. } => macro_checks_sent_at = sent_at,
+                ToClient::Mini { .. } => {}
                 ToClient::Done { .. } => continue,
             }
-            send(socket, &reply.to_wire(sent_at)).await?;
+            let bytes = encode_server(&reply.to_wire(sent_at));
+            download_bytes += bytes.len();
+            socket.send(Message::Binary(bytes.into())).await.map_err(|e| format!("send failed: {e}"))?;
         }
-        if let (false, Some(hold_started_at)) = (fill_logged, machine.hold_started_at()) {
-            fill_logged = true;
-            println!("[{id}] fill finished in {:.2} s", hold_started_at / 1000.0);
+        if let (false, Some(hold_started_at)) = (hold_logged, machine.hold_started_at()) {
+            hold_logged = true;
+            println!("[{id}] fill finished in {:.2} s after {} rounds, hold started", hold_started_at / 1000.0, machine.rounds_verified());
         }
         match machine.outcome() {
-            Some(Ok(_)) => {
+            Some(Ok(detail)) => {
                 return Ok(format!(
-                    "accepted after {} rounds, {:.1} s total, {:.1} MB uploaded",
+                    "{detail}; fill {} rounds, {:.1} s total, {:.2} MB uploaded, {:.2} MB downloaded",
                     machine.rounds_verified(),
                     now() / 1000.0,
-                    upload_bytes as f64 / 1048576.0
+                    upload_bytes as f64 / 1048576.0,
+                    download_bytes as f64 / 1048576.0
                 ));
             }
             Some(Err(e)) => return Err(e.clone()),
             None => {}
         }
-        loop {
-            let wait_ms = machine.deadline_at().map_or(0.0, |d| d - now()).max(0.0);
-            match receive(socket, Duration::from_secs_f64(wait_ms / 1000.0)).await? {
-                Some((next, bytes)) => {
-                    received_at = now();
-                    upload_bytes += bytes;
-                    message_bytes = bytes;
-                    message = next;
-                    break;
-                }
-                None => {
-                    machine.tick(now());
-                    if let Some(Err(e)) = machine.outcome() {
-                        return Err(e.clone());
-                    }
-                }
-            }
+        let wait_ms = machine.next_wakeup().map_or(1000.0, |at| at - now()).max(0.0);
+        if let Some((message, bytes)) = receive(socket, Duration::from_secs_f64(wait_ms / 1000.0)).await? {
+            upload_bytes += bytes;
+            incoming = Some((message, bytes, now()));
         }
     }
 }
 
-async fn run_session(mut socket: WebSocket, app: Arc<App>, block_count: u64) {
+async fn run_session(mut socket: WebSocket, app: Arc<App>, block_count: u64, overrides: ClientOverrides) {
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     if app.active.fetch_add(1, Ordering::SeqCst) >= app.config.max_sessions {
         app.active.fetch_sub(1, Ordering::SeqCst);
@@ -305,7 +369,7 @@ async fn run_session(mut socket: WebSocket, app: Arc<App>, block_count: u64) {
         return;
     }
     println!("[{id}] session started");
-    let outcome = run_rounds(&mut socket, &app, id, block_count).await;
+    let outcome = run_rounds(&mut socket, &app, id, block_count, overrides).await;
     let (accepted, detail) = match outcome {
         Ok(detail) => (true, detail),
         Err(detail) => (false, detail),
@@ -321,7 +385,8 @@ async fn upgrade(ws: WebSocketUpgrade, Query(params): Query<HashMap<String, Stri
         Some(mb) if app.config.client_sizes_mb.contains(&mb) => mb * 1024 * 1024 / 64,
         _ => app.config.block_count,
     };
-    ws.max_message_size(MAX_MESSAGE_BYTES).on_upgrade(move |socket| run_session(socket, app, block_count))
+    let overrides = if app.config.test_mode { ClientOverrides::from_query(&params) } else { ClientOverrides::default() };
+    ws.max_message_size(MAX_MESSAGE_BYTES).on_upgrade(move |socket| run_session(socket, app, block_count, overrides))
 }
 
 #[allow(deprecated)]
@@ -354,20 +419,28 @@ async fn main() {
     let mut sizes: Vec<u64> = config.client_sizes_mb.iter().map(|mb| mb * 1024 * 1024 / 64).collect();
     sizes.push(config.block_count);
     tokio::task::spawn_blocking(move || sizes.into_iter().for_each(|b| { zero_arena_root(b); })).await.unwrap();
+    let hold = config.hold;
     println!(
-        "pow_server on http://{} | protocol {PROTOCOL_VERSION} | arena {} MB | session {} s | fill chunk {} steps | checks {}+{} | session round {} steps | pace {}% of {}/{} ns + {} ms, budget {} ms",
+        "pow_server on http://{} | protocol {PROTOCOL_VERSION} | arena {} MB | hold {:.0} s | fill chunk {} steps, checks 2+{}, pace {}% of {} ns + {} ms, budget {} ms | mini-round {} steps every {:.2} ms, macro-round {} steps, checks 2+{} boundary+{} random | window {:.0}..{:.0} ms, fee {:.2}/s, stretch {:.2}x, tag limit {:.0} ms",
         config.bind,
         config.block_count * 64 >> 20,
-        config.session_seconds,
+        hold.hold_ms / 1000.0,
         config.sweep.chunk_steps,
         config.checks,
-        config.checks,
-        config.session_steps,
         config.pace_percent,
-        config.session_slowest_ns,
         config.sweep_slowest_ns,
         config.pace_round_ms,
-        config.pace_budget_ms
+        config.pace_budget_ms,
+        hold.mini_steps,
+        hold.period_ms,
+        hold.macro_steps,
+        hold.boundary_checks,
+        hold.random_checks,
+        hold.window_min_ms,
+        hold.window_max_ms,
+        hold.fee_per_s,
+        hold.stretch_max,
+        hold.hard_ms
     );
     let bind = config.bind;
     let web_dir = config.web_dir.clone();

@@ -1,36 +1,61 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use proto::Seed;
-use proto::StepKind;
 use proto::driver::{ClientDriver, DriverOutcome};
-use proto::pipeline::{NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
+use proto::hold::HoldClient;
+use proto::hold_server::HoldConfig;
+use proto::pipeline::{ClientOverrides, NextRound, PipelineConfig, PipelineServer, Schedule, ToClient};
 use proto::protocol::{Checks, Client, SweepPlan};
-use proto::wire::{ClientMessage, PROTOCOL_VERSION, ServerMessage, decode_client, decode_server, encode_client, encode_server};
+use proto::wire::{ClientMessage, HoldStatus, PROTOCOL_VERSION, ServerMessage, decode_client, decode_server, encode_client, encode_server};
 
 const BLOCKS: u64 = 3000;
-const STEPS: u32 = 500;
 const FILL_ROUNDS: u32 = 6;
 const SLACK_MS: f64 = 300.0;
 const ANSWER_MS: f64 = 2000.0;
+const PERIOD_MS: f64 = 10.0;
+const WINDOW_MIN_MS: f64 = 60.0;
+const WINDOW_MAX_MS: f64 = 600.0;
+const WARMUP_TAGS: u64 = 16;
 
-fn config(session_ms: f64, schedule: Option<Schedule>) -> PipelineConfig {
+fn hold_config(hold_ms: f64) -> HoldConfig {
+    HoldConfig {
+        reads: 8,
+        macro_steps: 500,
+        mini_steps: 125,
+        random_checks: 3,
+        boundary_checks: 2,
+        period_ms: PERIOD_MS,
+        max_in_flight: 64,
+        max_unverified_macros: 3,
+        window_min_ms: WINDOW_MIN_MS,
+        window_max_ms: WINDOW_MAX_MS,
+        median_factor: 1.5,
+        warmup_tags: WARMUP_TAGS,
+        fee_per_s: 1.0,
+        fee_base_ms: WINDOW_MIN_MS,
+        stretch_max: 11.0,
+        hard_ms: 3000.0,
+        answer_ms: ANSWER_MS,
+        hold_ms,
+    }
+}
+
+fn config(hold_ms: f64, schedule: Option<Schedule>) -> PipelineConfig {
     PipelineConfig {
         block_count: BLOCKS,
-        session_reads: 8,
-        session_steps: STEPS,
         sweep: SweepPlan {
-            chunk_steps: 1024,
+            chunk_steps: 256,
             first_refs: 8,
             second_refs: 4,
         },
         checks: 8,
         slack_ms: SLACK_MS,
-        session_step_ns: 3200.0,
-        sweep_step_ns: 2000.0,
+        sweep_step_ns: 8000.0,
         answer_ms: ANSWER_MS,
-        session_ms,
         schedule,
+        fill_round_ms: None,
+        hold: hold_config(hold_ms),
     }
 }
 
@@ -45,20 +70,70 @@ fn challenges(tag: u8) -> Box<dyn FnMut() -> Seed + Send> {
     })
 }
 
-fn new_pair(session_ms: f64, schedule: Option<Schedule>, tag: u8) -> (PipelineServer, PipelineClient) {
-    let server = PipelineServer::new(config(session_ms, schedule), challenges(tag)).unwrap();
-    let client = PipelineClient::new(&server.seed(), BLOCKS);
+fn new_pair(hold_ms: f64, schedule: Option<Schedule>, tag: u8) -> (PipelineServer, PipelineClient) {
+    pair_from(config(hold_ms, schedule), tag)
+}
+
+fn pair_from(settings: PipelineConfig, tag: u8) -> (PipelineServer, PipelineClient) {
+    let server = PipelineServer::new(settings, challenges(tag)).unwrap();
+    let client = PipelineClient::new(&server);
     (server, client)
 }
 
 struct PipelineClient {
-    client: Client,
+    fill: Option<Client>,
+    seed: Seed,
+    settings: PipelineConfig,
+    hold: Option<HoldClient>,
+    minis: VecDeque<Seed>,
+    checks: Option<(u64, Vec<u32>)>,
 }
 
 impl PipelineClient {
-    fn new(seed: &Seed, block_count: u64) -> PipelineClient {
+    fn new(server: &PipelineServer) -> PipelineClient {
         PipelineClient {
-            client: Client::new(seed, block_count),
+            fill: Some(Client::new(&server.seed(), BLOCKS)),
+            seed: server.seed(),
+            settings: *server.config(),
+            hold: None,
+            minis: VecDeque::new(),
+            checks: None,
+        }
+    }
+
+    fn fill(&mut self) -> &mut Client {
+        self.fill.as_mut().expect("fill client already moved to the hold")
+    }
+
+    fn hold_client(&mut self) -> &mut HoldClient {
+        if self.hold.is_none() {
+            let fill = self.fill.take().unwrap();
+            let params = self.settings.hold.params(BLOCKS);
+            self.hold = Some(HoldClient::from_fill(fill, &self.seed, params).unwrap());
+        }
+        self.hold.as_mut().unwrap()
+    }
+
+    fn hold_work(&mut self) -> Vec<ClientMessage> {
+        let mut out = Vec::new();
+        loop {
+            if let Some((index, steps)) = self.checks.take() {
+                let answer = self.hold_client().answer(index, &steps).unwrap();
+                out.push(ClientMessage::MacroAnswer { index: index as u32, answer });
+                continue;
+            }
+            let hold = self.hold_client();
+            if hold.macro_complete() && hold.awaiting_answer().is_none() {
+                let (index, commitment) = hold.commit().unwrap();
+                out.push(ClientMessage::MacroCommit { index: index as u32, commitment });
+                continue;
+            }
+            if hold.macro_complete() {
+                return out;
+            }
+            let Some(challenge) = self.minis.pop_front() else { return out };
+            let (index, tag) = self.hold_client().run_mini(&challenge).unwrap();
+            out.push(ClientMessage::Tag { index, tag });
         }
     }
 
@@ -68,12 +143,20 @@ impl PipelineClient {
             ToClient::ChecksAndNext { round, checks, next } => {
                 let mut out = vec![ClientMessage::Answer {
                     round: *round,
-                    answer: self.client.answer(checks),
+                    answer: self.fill().answer(checks),
                 }];
                 if let Some(next) = next {
                     out.push(commit_for(self, next));
                 }
                 out
+            }
+            ToClient::Mini { challenge, .. } => {
+                self.minis.push_back(*challenge);
+                self.hold_work()
+            }
+            ToClient::MacroChecks { index, steps } => {
+                self.checks = Some((*index, steps.clone()));
+                self.hold_work()
             }
             ToClient::Done { .. } => Vec::new(),
         }
@@ -93,13 +176,22 @@ fn done_accepted(messages: &[ToClient]) -> Option<bool> {
     })
 }
 
-fn run_honest(server: &mut PipelineServer, client: &mut PipelineClient, mut delay: impl FnMut(&ClientMessage, u32) -> f64) {
+fn run_honest(server: &mut PipelineServer, client: &mut PipelineClient, mut delay: impl FnMut(&ClientMessage, u32) -> f64) -> f64 {
     let mut now = 0.0;
     let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
     let mut sent = 0u32;
-    while let Some(message) = inbox.pop_front() {
+    loop {
+        let Some(message) = inbox.pop_front() else {
+            if server.outcome().is_some() {
+                return now;
+            }
+            let (at, replies) = wake_up(server, now);
+            now = at;
+            inbox.extend(replies);
+            continue;
+        };
         if matches!(message, ToClient::Done { .. }) {
-            break;
+            return now;
         }
         for reply in client.on_message(&message) {
             now += delay(&reply, sent);
@@ -107,6 +199,13 @@ fn run_honest(server: &mut PipelineServer, client: &mut PipelineClient, mut dela
             inbox.extend(server.handle(reply, now));
         }
     }
+}
+
+fn wake_up(server: &mut PipelineServer, now: f64) -> (f64, Vec<ToClient>) {
+    let at = server.next_wakeup().expect("server went silent").max(now);
+    let replies = server.tick(at);
+    assert!(!replies.is_empty() || server.outcome().is_some(), "wake-up at {at} changed nothing");
+    (at, replies)
 }
 
 fn play_until_checks(server: &mut PipelineServer, client: &mut PipelineClient, round: u32) -> (ToClient, f64) {
@@ -135,17 +234,17 @@ fn split(message: ToClient) -> (u32, Checks, Option<NextRound>) {
 }
 
 fn commit_for(client: &mut PipelineClient, next: &NextRound) -> ClientMessage {
-    client.client.run_round(&next.plan, &next.challenge);
+    client.fill().run_round(&next.plan, &next.challenge);
     ClientMessage::Commit {
         round: next.round,
-        commitment: client.client.commit(),
+        commitment: client.fill().commit(),
     }
 }
 
 fn answer_bytes(client: &mut PipelineClient, checks: &Checks) -> Vec<u8> {
     encode_client(&ClientMessage::Answer {
         round: 0,
-        answer: client.client.answer(checks),
+        answer: client.fill().answer(checks),
     })
 }
 
@@ -156,15 +255,19 @@ fn answer_from(bytes: &[u8], round: u32) -> ClientMessage {
     }
 }
 
-const ROUND: u32 = FILL_ROUNDS + 2;
+fn verified_macros(server: &PipelineServer) -> u64 {
+    server.hold().map_or(0, |h| h.verified_macros())
+}
+
+const ROUND: u32 = FILL_ROUNDS - 3;
 
 #[test]
-fn honest_pipelined_client_passes_fill_and_session_rounds() {
+fn honest_pipelined_client_passes_fill_and_hold() {
     let (mut server, mut client) = new_pair(50.0, None, 1);
     run_honest(&mut server, &mut client, |_, _| 1.0);
     assert!(server.accepted(), "{:?}", server.outcome());
-    assert!(server.rounds_verified() > FILL_ROUNDS);
-    assert!(server.session_rounds_verified() >= 2);
+    assert_eq!(server.rounds_verified(), FILL_ROUNDS);
+    assert!(verified_macros(&server) >= 2);
 }
 
 #[test]
@@ -177,6 +280,7 @@ fn pipelined_commitments_match_the_sequential_reference() {
     while let Some(message) = inbox.pop_front() {
         match &message {
             ToClient::Start(n) | ToClient::ChecksAndNext { next: Some(n), .. } => issued.push(*n),
+            ToClient::Mini { .. } => break,
             _ => {}
         }
         for reply in client.on_message(&message) {
@@ -187,7 +291,8 @@ fn pipelined_commitments_match_the_sequential_reference() {
             inbox.extend(server.handle(reply, now));
         }
     }
-    assert!(server.accepted());
+    assert!(server.hold_started_at().is_some(), "{:?}", server.outcome());
+    assert_eq!(issued.len(), FILL_ROUNDS as usize);
     assert_eq!(issued.len(), commits.len());
     let mut reference = Client::new(&server.seed(), BLOCKS);
     for (k, (n, commit)) in issued.iter().zip(&commits).enumerate() {
@@ -218,7 +323,7 @@ fn forged_answer_fails_session_and_next_commit_gets_no_checks() {
     let (mut server, mut client) = new_pair(1000.0, None, 4);
     let (message, now) = play_until_checks(&mut server, &mut client, ROUND);
     let (round, checks, next) = split(message);
-    let mut answer = client.client.answer(&checks);
+    let mut answer = client.fill().answer(&checks);
     answer.steps[1].after.blocks[0][5] ^= 1;
     let reply = server.handle(ClientMessage::Answer { round, answer }, now + 1.0);
     assert_eq!(done_accepted(&reply), Some(false));
@@ -317,8 +422,8 @@ fn answer_from_arena_already_advanced_to_next_round_is_rejected() {
     let (message, now) = play_until_checks(&mut server, &mut client, ROUND);
     let (round, checks, next) = split(message);
     let next = next.unwrap();
-    client.client.run_round(&next.plan, &next.challenge);
-    let lazy = catch_unwind(AssertUnwindSafe(|| client.client.answer(&checks)));
+    client.fill().run_round(&next.plan, &next.challenge);
+    let lazy = catch_unwind(AssertUnwindSafe(|| client.fill().answer(&checks)));
     match lazy {
         Err(_) => {}
         Ok(answer) => {
@@ -335,15 +440,15 @@ fn commit_computed_with_the_previous_challenge_is_rejected() {
     let (message, now) = play_until_checks(&mut server, &mut client, ROUND - 1);
     let (round, checks, next) = split(message);
     let current = next.unwrap();
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     assert!(server.handle(ClientMessage::Answer { round, answer }, now + 1.0).is_empty());
     let (round, checks, next) = split(server.handle(commit_for(&mut client, &current), now + 2.0).pop().unwrap());
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     assert!(server.handle(ClientMessage::Answer { round, answer }, now + 3.0).is_empty());
     let mut forged = next.unwrap();
     forged.challenge = current.challenge;
     let (_, checks, _) = split(server.handle(commit_for(&mut client, &forged), now + 4.0).pop().unwrap());
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     let reply = server.handle(ClientMessage::Answer { round: forged.round, answer }, now + 5.0);
     assert_eq!(done_accepted(&reply), Some(false));
 }
@@ -356,12 +461,12 @@ fn commit_computed_with_another_sessions_challenge_is_rejected() {
     let (mut server, mut client) = new_pair(1000.0, None, 15);
     let (message, now) = play_until_checks(&mut server, &mut client, ROUND);
     let (round, checks, next) = split(message);
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     assert!(server.handle(ClientMessage::Answer { round, answer }, now + 1.0).is_empty());
     let mut forged = next.unwrap();
     forged.challenge = other_next.unwrap().challenge;
     let (_, checks, _) = split(server.handle(commit_for(&mut client, &forged), now + 2.0).pop().unwrap());
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     let reply = server.handle(ClientMessage::Answer { round: forged.round, answer }, now + 3.0);
     assert_eq!(done_accepted(&reply), Some(false));
 }
@@ -383,14 +488,16 @@ fn play_until_final_checks(server: &mut PipelineServer, client: &mut PipelineCli
 }
 
 #[test]
-fn last_round_is_accepted_only_after_its_answer_verifies() {
+fn hold_starts_only_after_the_last_fill_answer_verifies() {
     let (mut server, mut client) = new_pair(10.0, None, 16);
     let (message, now) = play_until_final_checks(&mut server, &mut client);
-    assert!(server.outcome().is_none(), "accepted before the last answer");
+    assert!(server.outcome().is_none() && server.hold_started_at().is_none(), "hold started before the last fill answer");
     let (round, checks, _) = split(message);
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     let reply = server.handle(ClientMessage::Answer { round, answer }, now + 1.0);
-    assert_eq!(done_accepted(&reply), Some(true));
+    assert!(matches!(reply.as_slice(), [ToClient::Mini { index: 0, .. }]), "{:?}", server.outcome());
+    assert_eq!(server.hold_started_at(), Some(now + 1.0));
+    assert_eq!(server.rounds_verified(), FILL_ROUNDS);
 }
 
 #[test]
@@ -398,7 +505,7 @@ fn forged_last_answer_is_rejected() {
     let (mut server, mut client) = new_pair(10.0, None, 17);
     let (message, now) = play_until_final_checks(&mut server, &mut client);
     let (round, checks, _) = split(message);
-    let mut answer = client.client.answer(&checks);
+    let mut answer = client.fill().answer(&checks);
     answer.steps[0].reads[0].blocks[0][0] ^= 1;
     let reply = server.handle(ClientMessage::Answer { round, answer }, now + 1.0);
     assert_eq!(done_accepted(&reply), Some(false));
@@ -417,7 +524,7 @@ fn late_last_answer_is_rejected() {
     let (mut server, mut client) = new_pair(10.0, None, 19);
     let (message, now) = play_until_final_checks(&mut server, &mut client);
     let (round, checks, _) = split(message);
-    let answer = client.client.answer(&checks);
+    let answer = client.fill().answer(&checks);
     let reply = server.handle(ClientMessage::Answer { round, answer }, now + ANSWER_MS + 1.0);
     assert_eq!(done_accepted(&reply), Some(false));
 }
@@ -427,11 +534,11 @@ fn commit_after_the_last_round_is_rejected() {
     let (mut server, mut client) = new_pair(10.0, None, 20);
     let (message, now) = play_until_final_checks(&mut server, &mut client);
     let (_, checks, _) = split(message);
-    let _ = client.client.answer(&checks);
+    let _ = client.fill().answer(&checks);
     let reply = server.handle(
         ClientMessage::Commit {
             round: 99,
-            commitment: client.client.commit(),
+            commitment: client.fill().commit(),
         },
         now + 1.0,
     );
@@ -439,37 +546,47 @@ fn commit_after_the_last_round_is_rejected() {
 }
 
 #[test]
-fn session_includes_whole_fill_and_a_session_round_even_with_zero_hold_time() {
-    let (mut server, mut client) = new_pair(0.0, None, 21);
+fn session_includes_whole_fill_and_a_macro_round_even_with_a_short_hold_time() {
+    let mut settings = config(1.0, None);
+    settings.hold.stretch_max = 1e6;
+    let (mut server, mut client) = pair_from(settings, 21);
     run_honest(&mut server, &mut client, |_, _| 1.0);
     assert!(server.accepted());
-    assert_eq!(server.rounds_verified(), FILL_ROUNDS + 1);
-    assert_eq!(server.session_rounds_verified(), 1);
+    assert_eq!(server.rounds_verified(), FILL_ROUNDS);
+    assert_eq!(verified_macros(&server), 1);
 }
 
 #[test]
-fn hold_time_starts_when_first_session_challenge_is_sent() {
-    let (mut server, mut client) = new_pair(30.0, None, 22);
-    let mut fill_end: Option<f64> = None;
-    let mut last_commit = 0.0;
+fn hold_time_starts_when_the_first_mini_round_challenge_is_sent() {
+    let (mut server, mut client) = new_pair(300.0, None, 22);
+    let mut first_mini_at: Option<f64> = None;
     let mut now = 0.0;
     let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
-    while let Some(message) = inbox.pop_front() {
-        if let ToClient::ChecksAndNext { next: Some(n), .. } = &message {
-            if fill_end.is_none() && matches!(n.plan.kind, StepKind::Session { .. }) {
-                fill_end = Some(now);
+    loop {
+        let Some(message) = inbox.pop_front() else {
+            if server.outcome().is_some() {
+                break;
             }
-        }
+            let (at, released) = wake_up(&mut server, now);
+            now = at;
+            if first_mini_at.is_none() && released.iter().any(|m| matches!(m, ToClient::Mini { .. })) {
+                first_mini_at = Some(now);
+            }
+            inbox.extend(released);
+            continue;
+        };
         for reply in client.on_message(&message) {
             now += 1.0;
-            if matches!(reply, ClientMessage::Commit { .. }) {
-                last_commit = now;
+            let replies = server.handle(reply, now);
+            if first_mini_at.is_none() && replies.iter().any(|m| matches!(m, ToClient::Mini { .. })) {
+                first_mini_at = Some(now);
             }
-            inbox.extend(server.handle(reply, now));
+            inbox.extend(replies);
         }
     }
-    assert!(server.accepted());
-    assert!(last_commit - fill_end.unwrap() >= 30.0);
+    assert!(server.accepted(), "{:?}", server.outcome());
+    assert_eq!(server.hold_started_at(), first_mini_at);
+    assert!(now - first_mini_at.unwrap() >= 300.0);
 }
 
 #[test]
@@ -486,8 +603,7 @@ fn messages_after_failure_never_accept() {
 }
 
 const SCHEDULE: Schedule = Schedule {
-    session_step_ns: 3200.0,
-    sweep_step_ns: 2000.0,
+    sweep_step_ns: 8000.0,
     pace_factor: 1.0,
     round_ms: 5.0,
     budget_ms: 60.0,
@@ -496,8 +612,8 @@ const SCHEDULE: Schedule = Schedule {
 #[test]
 fn cumulative_schedule_passes_honest_client_with_one_stall() {
     let (mut server, mut client) = new_pair(200.0, Some(SCHEDULE), 24);
-    run_honest(&mut server, &mut client, |m, i| match m {
-        ClientMessage::Commit { .. } if i == 40 => 50.0,
+    run_honest(&mut server, &mut client, |m, _| match m {
+        ClientMessage::Commit { round: 3, .. } => 50.0,
         ClientMessage::Commit { .. } => 3.0,
         _ => 0.5,
     });
@@ -513,10 +629,7 @@ fn cumulative_schedule_stops_attacker_who_waits_for_every_per_round_deadline() {
     while let Some(message) = inbox.pop_front() {
         match &message {
             ToClient::Start(n) => deadline = now + SLACK_MS + n.plan.steps as f64 * 0.002 - 1.0,
-            ToClient::ChecksAndNext { next: Some(n), .. } => {
-                let per_step = if matches!(n.plan.kind, StepKind::Session { .. }) { 0.0032 } else { 0.002 };
-                deadline = now + SLACK_MS + n.plan.steps as f64 * per_step - 1.0;
-            }
+            ToClient::ChecksAndNext { next: Some(n), .. } => deadline = now + SLACK_MS + n.plan.steps as f64 * 0.002 - 1.0,
             _ => {}
         }
         for reply in client.on_message(&message) {
@@ -549,6 +662,9 @@ fn server_rejects_another_protocol_version() {
     let (mut server, _) = new_pair(10.0, None, 28);
     let reply = server.handle(decode_client(&[3]).unwrap(), 0.0);
     assert_eq!(done_accepted(&reply), Some(false));
+    let (mut server, _) = new_pair(10.0, None, 29);
+    let reply = server.handle(ClientMessage::Ready { version: PROTOCOL_VERSION - 1 }, 0.0);
+    assert_eq!(done_accepted(&reply), Some(false));
 }
 
 #[test]
@@ -558,13 +674,31 @@ fn client_rejects_another_protocol_version() {
             version,
             seed: [7u8; 32],
             block_count: BLOCKS,
+            hold: config(10.0, None).hold_shape(),
         })
     };
     let error = ClientDriver::default().handle_server_bytes(&hello(PROTOCOL_VERSION + 1)).err().unwrap();
     assert!(error.contains("protocol version"), "{error}");
+    let error = ClientDriver::default().handle_server_bytes(&hello(PROTOCOL_VERSION - 1)).err().unwrap();
+    assert!(error.contains("protocol version"), "{error}");
     let legacy = &hello(PROTOCOL_VERSION)[..41];
     assert!(ClientDriver::default().handle_server_bytes(legacy).is_err());
+    let mut broken = hello(PROTOCOL_VERSION);
+    broken[49..53].copy_from_slice(&7u32.to_le_bytes());
+    assert!(ClientDriver::default().handle_server_bytes(&broken).is_err());
     assert!(ClientDriver::default().handle_server_bytes(&hello(PROTOCOL_VERSION)).is_ok());
+}
+
+
+fn deliver(replies: Vec<ToClient>, now: f64, inbox: &mut VecDeque<Vec<u8>>) {
+    for out in replies {
+        let bytes = encode_server(&out.to_wire(now + 1.0));
+        if let (ToClient::Start(issued) | ToClient::ChecksAndNext { next: Some(issued), .. }, Ok(ServerMessage::Challenge(sent) | ServerMessage::ChecksAndNext { next: Some(sent), .. })) = (&out, decode_server(&bytes)) {
+            assert_eq!(sent.deadline_ms, (issued.deadline_at - now - 1.0) as u32);
+            assert!(sent.deadline_ms as f64 > SLACK_MS - 2.0);
+        }
+        inbox.push_back(bytes);
+    }
 }
 
 #[test]
@@ -575,40 +709,286 @@ fn honest_driver_over_the_wire_is_accepted_and_sees_deadlines_from_sending() {
         version: PROTOCOL_VERSION,
         seed: server.seed(),
         block_count: BLOCKS,
+        hold: server.config().hold_shape(),
     })]);
     let mut now = 0.0;
     let mut answers = 0;
     let mut finished = None;
-    while let Some(bytes) = inbox.pop_front() {
+    while finished.is_none() {
+        let Some(bytes) = inbox.pop_front() else {
+            let (at, replies) = wake_up(&mut server, now);
+            now = at;
+            deliver(replies, now, &mut inbox);
+            continue;
+        };
         let mut outcome = driver.handle_server_bytes(&bytes).unwrap();
         loop {
-            let (reply, more) = match outcome {
-                DriverOutcome::Reply(reply) => (reply, false),
-                DriverOutcome::ReplyThenContinue(reply) => (reply, true),
-                DriverOutcome::Finished { accepted, .. } => {
-                    finished = Some(accepted);
-                    break;
-                }
-                DriverOutcome::Idle => break,
-            };
-            let message = decode_client(&reply).unwrap();
-            answers += u32::from(matches!(message, ClientMessage::Answer { .. }));
-            now += 1.0;
-            for out in server.handle(message, now) {
-                let bytes = encode_server(&out.to_wire(now + 1.0));
-                if let (ToClient::Start(issued) | ToClient::ChecksAndNext { next: Some(issued), .. }, Ok(ServerMessage::Challenge(sent) | ServerMessage::ChecksAndNext { next: Some(sent), .. })) = (&out, decode_server(&bytes)) {
-                    assert_eq!(sent.deadline_ms, (issued.deadline_at - now - 1.0) as u32);
-                    assert!(sent.deadline_ms as f64 > SLACK_MS - 2.0);
-                }
-                inbox.push_back(bytes);
-            }
-            if !more {
+            if let DriverOutcome::Finished { accepted, .. } = outcome {
+                finished = Some(accepted);
                 break;
             }
-            outcome = driver.continue_round().unwrap();
+            while let Some(reply) = driver.take_outgoing() {
+                let message = decode_client(&reply).unwrap();
+                answers += u32::from(matches!(message, ClientMessage::Answer { .. } | ClientMessage::MacroAnswer { .. }));
+                now += 1.0;
+                deliver(server.handle(message, now), now, &mut inbox);
+            }
+            if outcome != DriverOutcome::Busy {
+                break;
+            }
+            outcome = driver.continue_work().unwrap();
         }
     }
     assert_eq!(finished, Some(true));
     assert!(server.accepted());
-    assert_eq!(answers, server.rounds_verified());
+    assert_eq!(answers as u64, server.rounds_verified() as u64 + verified_macros(&server));
+}
+
+struct Timed {
+    now: f64,
+    statuses: Vec<HoldStatus>,
+}
+
+fn play_timed(server: &mut PipelineServer, client: &mut PipelineClient, uplink_ms: f64, mut extra_ms: impl FnMut(u64) -> f64) -> Timed {
+    let mut timed = Timed { now: 0.0, statuses: Vec::new() };
+    let mut inbox: VecDeque<ToClient> = server.handle(ready(), 0.0).into();
+    let mut uplink: VecDeque<(f64, ClientMessage)> = VecDeque::new();
+    let mut free_at = 0.0f64;
+    while server.outcome().is_none() {
+        let client_at = if inbox.is_empty() { f64::INFINITY } else { free_at.max(timed.now) };
+        let uplink_at = uplink.front().map_or(f64::INFINITY, |(at, _)| *at);
+        let wake_at = server.next_wakeup().unwrap_or(f64::INFINITY);
+        if client_at <= uplink_at && client_at <= wake_at {
+            timed.now = client_at;
+            let message = inbox.pop_front().unwrap();
+            let mut busy_ms = 0.01;
+            if let ToClient::Mini { index, status, .. } = &message {
+                timed.statuses.push(*status);
+                busy_ms = 1.0 + extra_ms(*index);
+            }
+            free_at = timed.now + busy_ms;
+            for reply in client.on_message(&message) {
+                uplink.push_back((free_at + uplink_ms, reply));
+            }
+        } else if uplink_at <= wake_at {
+            timed.now = uplink_at;
+            let (_, message) = uplink.pop_front().unwrap();
+            inbox.extend(server.handle(message, timed.now));
+        } else {
+            let (at, replies) = wake_up(server, timed.now);
+            timed.now = at;
+            inbox.extend(replies);
+        }
+    }
+    timed
+}
+
+fn failure(server: &PipelineServer) -> String {
+    server.outcome().unwrap().clone().unwrap_err()
+}
+
+fn hold_seconds(server: &PipelineServer, timed: &Timed) -> f64 {
+    timed.now - server.hold_started_at().unwrap()
+}
+
+#[test]
+fn a_late_tag_within_the_hard_limit_is_not_credited_and_stretches_the_hold() {
+    let (mut server, mut client) = new_pair(1000.0, None, 30);
+    let timed = play_timed(&mut server, &mut client, 0.0, |index| if index == 30 { 400.0 } else { 0.0 });
+    assert!(server.accepted(), "{:?}", server.outcome());
+    let hold = server.hold().unwrap();
+    let overdue = hold.overdue_ms(timed.now);
+    assert!(overdue > 300.0 && overdue < 400.0, "overdue {overdue}");
+    assert!(hold_seconds(&server, &timed) >= 1000.0 + overdue);
+    assert_eq!(hold.fee(), 0.0);
+}
+
+#[test]
+fn tags_always_later_than_the_window_are_never_credited_and_fail_at_the_stretch_limit() {
+    let mut settings = config(1000.0, None);
+    settings.hold.window_min_ms = 60.0;
+    settings.hold.window_max_ms = 60.0;
+    settings.hold.stretch_max = 2.0;
+    settings.hold.period_ms = 40.0;
+    let (mut server, mut client) = pair_from(settings, 31);
+    let timed = play_timed(&mut server, &mut client, 100.0, |_| 0.0);
+    assert!(!server.accepted());
+    assert!(failure(&server).contains("hold not credited in time"), "{}", failure(&server));
+    assert!(hold_seconds(&server, &timed) <= 2000.0 + 1.0);
+}
+
+#[test]
+fn a_tag_after_the_hard_limit_fails_whatever_the_window_and_stretch_allow() {
+    for (window_min, window_max, stretch) in [(60.0, 600.0, 11.0), (2000.0, 2000.0, 5.0)] {
+        let mut settings = config(5000.0, None);
+        settings.hold.window_min_ms = window_min;
+        settings.hold.window_max_ms = window_max;
+        settings.hold.stretch_max = stretch;
+        let (mut server, mut client) = pair_from(settings, 32);
+        play_timed(&mut server, &mut client, 0.0, |index| if index == 5 { 3001.0 } else { 0.0 });
+        assert!(!server.accepted());
+        assert_eq!(failure(&server), "mini-round 5: no tag 3000 ms after release");
+    }
+}
+
+#[test]
+fn window_is_the_maximum_during_warm_up_then_one_and_a_half_median_with_a_fee_above_the_base() {
+    let (mut server, mut client) = new_pair(1000.0, None, 33);
+    let timed = play_timed(&mut server, &mut client, 0.0, |_| 0.0);
+    assert!(server.accepted(), "{:?}", server.outcome());
+    assert!(timed.statuses.iter().filter(|s| (s.tags_received as u64) < WARMUP_TAGS).all(|s| s.window_ms == WINDOW_MAX_MS as u16));
+    assert!(timed.statuses.iter().filter(|s| s.tags_received as u64 >= WARMUP_TAGS).all(|s| s.window_ms == WINDOW_MIN_MS as u16 && s.fee_permille == 0));
+    let mut settings = config(1000.0, None);
+    settings.hold.period_ms = 40.0;
+    let (mut server, mut client) = pair_from(settings, 34);
+    let timed = play_timed(&mut server, &mut client, 100.0, |_| 0.0);
+    assert!(server.accepted(), "{:?}", server.outcome());
+    let hold = server.hold().unwrap();
+    let median = 1.0 + 100.0;
+    assert!((hold.window_ms() - 1.5 * median).abs() < 2.0, "window {}", hold.window_ms());
+    assert!((hold.fee() - (hold.window_ms() - WINDOW_MIN_MS) / 1000.0).abs() < 1e-9);
+    assert!(hold.fee() > 0.08);
+    assert_eq!(hold.overdue_ms(timed.now), 0.0);
+    assert!(hold_seconds(&server, &timed) >= 1000.0 * (1.0 + hold.fee()));
+    assert_eq!(timed.statuses.last().unwrap().fee_permille, (hold.fee() * 1000.0).round() as u16);
+}
+
+#[test]
+fn page_window_and_fee_reach_the_hold_and_page_fill_deadlines_replace_the_schedule() {
+    let overrides = ClientOverrides {
+        fill_round_ms: Some(5000),
+        window_min_ms: Some(300),
+        window_max_ms: Some(300),
+        fee: Some(1.0),
+        ..ClientOverrides::default()
+    };
+    let mut settings = config(1000.0, Some(SCHEDULE));
+    overrides.apply(&mut settings);
+    let (mut server, mut client) = pair_from(settings, 35);
+    let mut deadlines = Vec::new();
+    let mut now = 0.0;
+    let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
+    while let Some(message) = inbox.pop_front() {
+        if let ToClient::Start(n) | ToClient::ChecksAndNext { next: Some(n), .. } = &message {
+            deadlines.push(n.deadline_at - now);
+        }
+        if matches!(message, ToClient::Mini { .. }) {
+            break;
+        }
+        for reply in client.on_message(&message) {
+            now += 1.0;
+            inbox.extend(server.handle(reply, now));
+        }
+    }
+    assert_eq!(deadlines.len(), FILL_ROUNDS as usize);
+    assert!(deadlines.iter().all(|d| *d == 5000.0), "{deadlines:?}");
+    let (mut server, mut client) = pair_from(settings, 36);
+    let timed = play_timed(&mut server, &mut client, 0.0, |_| 0.0);
+    assert!(server.accepted(), "{:?}", server.outcome());
+    assert!(timed.statuses.iter().all(|s| s.window_ms == 300 && s.fee_permille == 240));
+    assert!(hold_seconds(&server, &timed) >= 1240.0);
+}
+
+#[test]
+fn macro_answer_just_before_the_deadline_passes_and_just_after_fails() {
+    for (late_ms, accepted) in [(-1.0, true), (1.0, false)] {
+        let mut settings = config(1.0, None);
+        settings.hold.stretch_max = 1e6;
+        let (mut server, mut client) = pair_from(settings, 37);
+        let mut now = 0.0;
+        let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
+        let mut checks_at = None;
+        while server.outcome().is_none() {
+            let Some(message) = inbox.pop_front() else {
+                let (at, replies) = wake_up(&mut server, now);
+                now = at;
+                inbox.extend(replies);
+                continue;
+            };
+            if matches!(message, ToClient::MacroChecks { .. }) {
+                checks_at = Some(now);
+            }
+            for reply in client.on_message(&message) {
+                now = match (&reply, checks_at) {
+                    (ClientMessage::MacroAnswer { .. }, Some(at)) => at + ANSWER_MS + late_ms,
+                    _ => now + 0.01,
+                };
+                inbox.extend(server.handle(reply, now));
+            }
+        }
+        assert_eq!(server.accepted(), accepted, "{:?}", server.outcome());
+        if !accepted {
+            assert_eq!(failure(&server), "macro-round 0: answer deadline missed");
+        }
+    }
+}
+
+#[test]
+fn without_page_parameters_the_server_settings_stay() {
+    let mut settings = config(1000.0, None);
+    ClientOverrides::default().apply(&mut settings);
+    assert_eq!(settings.hold, hold_config(1000.0));
+    assert_eq!(settings.fill_round_ms, None);
+    let (mut server, mut client) = pair_from(settings, 38);
+    let (message, now) = play_until_checks(&mut server, &mut client, ROUND);
+    let next = split(message).2.unwrap();
+    assert!(next.deadline_at > now + SLACK_MS && next.deadline_at < now + SLACK_MS + 10.0);
+    let (mut server, mut client) = pair_from(settings, 39);
+    let timed = play_timed(&mut server, &mut client, 0.0, |_| 0.0);
+    assert!(server.accepted(), "{:?}", server.outcome());
+    assert!(timed.statuses.iter().all(|s| s.window_ms == WINDOW_MAX_MS as u16 || s.window_ms == WINDOW_MIN_MS as u16));
+}
+
+fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+#[test]
+fn page_parameters_are_clamped_to_their_bounds_and_garbage_is_ignored() {
+    assert_eq!(ClientOverrides::from_query(&query(&[])), ClientOverrides::default());
+    let low = ClientOverrides::from_query(&query(&[("hold_s", "1"), ("fill_ms", "0"), ("window_min_ms", "1"), ("window_max_ms", "5"), ("fee", "-2"), ("stretch_max", "0.5")]));
+    assert_eq!(
+        low,
+        ClientOverrides {
+            hold_seconds: Some(5),
+            fill_round_ms: Some(50),
+            window_min_ms: Some(20),
+            window_max_ms: Some(20),
+            fee: Some(0.0),
+            stretch_max: Some(1.0),
+        }
+    );
+    let high = ClientOverrides::from_query(&query(&[("hold_s", "99999"), ("fill_ms", "20000"), ("window_min_ms", "5000"), ("window_max_ms", "2001"), ("fee", "11"), ("stretch_max", "6")]));
+    assert_eq!(
+        high,
+        ClientOverrides {
+            hold_seconds: Some(300),
+            fill_round_ms: Some(10_000),
+            window_min_ms: Some(2000),
+            window_max_ms: Some(2000),
+            fee: Some(10.0),
+            stretch_max: Some(5.0),
+        }
+    );
+    let garbage = ClientOverrides::from_query(&query(&[("hold_s", "-3"), ("fill_ms", ""), ("window_min_ms", "1e3"), ("window_max_ms", "x"), ("fee", "NaN"), ("stretch_max", "inf")]));
+    assert_eq!(garbage, ClientOverrides::default());
+    assert!(ClientOverrides::from_query(&query(&[("hold_ms", "300"), ("misses", "3")])) == ClientOverrides::default());
+    let inside = ClientOverrides::from_query(&query(&[("hold_s", "30"), ("fill_ms", "300"), ("window_min_ms", "150"), ("window_max_ms", "250"), ("fee", "0.5"), ("stretch_max", "3")]));
+    let mut settings = config(1.0, Some(SCHEDULE));
+    inside.apply(&mut settings);
+    assert_eq!(settings.hold.hold_ms, 30_000.0);
+    assert_eq!(settings.fill_round_ms, Some(300.0));
+    assert_eq!((settings.hold.window_min_ms, settings.hold.window_max_ms), (150.0, 250.0));
+    assert_eq!((settings.hold.fee_per_s, settings.hold.stretch_max), (0.5, 3.0));
+    assert_eq!(settings.hold.fee_base_ms, WINDOW_MIN_MS);
+    for (pairs, expected) in [
+        (vec![("window_min_ms", "900")], (900.0, 900.0)),
+        (vec![("window_max_ms", "30")], (30.0, 30.0)),
+        (vec![("window_min_ms", "400"), ("window_max_ms", "200")], (400.0, 400.0)),
+    ] {
+        let mut settings = config(1.0, None);
+        ClientOverrides::from_query(&query(&pairs)).apply(&mut settings);
+        assert_eq!((settings.hold.window_min_ms, settings.hold.window_max_ms), expected, "{pairs:?}");
+        assert!(PipelineServer::new(settings, challenges(40)).is_ok());
+    }
 }

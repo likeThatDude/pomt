@@ -2,7 +2,7 @@ use crate::merkle::{Hash, WindowProof};
 use crate::protocol::{Answer, Checks, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide};
 use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, Seed, State, StepKind};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const LEGACY_VERSION: u32 = 1;
 const MAX_CHECKS: usize = 256;
@@ -20,10 +20,29 @@ pub struct RoundChallenge {
     pub deadline_ms: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldShape {
+    pub reads: u32,
+    pub mini_steps: u32,
+    pub macro_steps: u32,
+    pub period_us: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldStatus {
+    pub window_ms: u16,
+    pub fee_permille: u16,
+    pub overdue_ms: u32,
+    pub tags_received: u32,
+    pub last_latency_ms: u16,
+}
+
 pub enum ServerMessage {
-    Hello { version: u32, seed: Seed, block_count: u64 },
+    Hello { version: u32, seed: Seed, block_count: u64, hold: HoldShape },
     Challenge(RoundChallenge),
     ChecksAndNext { round: u32, checks: Checks, next: Option<RoundChallenge> },
+    Mini { index: u64, challenge: Seed, status: HoldStatus },
+    MacroChecks { index: u32, checks: Checks },
     Done { accepted: bool, detail: String },
 }
 
@@ -31,6 +50,9 @@ pub enum ClientMessage {
     Ready { version: u32 },
     Commit { round: u32, commitment: Commitment },
     Answer { round: u32, answer: Answer },
+    Tag { index: u64, tag: Hash },
+    MacroCommit { index: u32, commitment: Commitment },
+    MacroAnswer { index: u32, answer: Answer },
 }
 
 struct Writer {
@@ -40,6 +62,9 @@ struct Writer {
 impl Writer {
     fn u8(&mut self, v: u8) {
         self.buf.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -73,6 +98,9 @@ impl<'a> Reader<'a> {
     }
     fn u8(&mut self) -> WireResult<u8> {
         Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> WireResult<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
     fn u32(&mut self) -> WireResult<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
@@ -300,14 +328,26 @@ fn read_answer(r: &mut Reader) -> WireResult<Answer> {
     Ok(Answer { steps, window, proofs })
 }
 
+fn read_commitment(r: &mut Reader) -> WireResult<Commitment> {
+    let final_state: State = r.array::<STATE_BYTES>()?;
+    Ok(Commitment {
+        final_state,
+        arena_root: r.array::<32>()?,
+    })
+}
+
 pub fn encode_server(message: &ServerMessage) -> Vec<u8> {
     let mut w = Writer { buf: Vec::new() };
     match message {
-        ServerMessage::Hello { version, seed, block_count } => {
+        ServerMessage::Hello { version, seed, block_count, hold } => {
             w.u8(1);
             w.bytes(seed);
             w.u64(*block_count);
             w.u32(*version);
+            w.u32(hold.reads);
+            w.u32(hold.mini_steps);
+            w.u32(hold.macro_steps);
+            w.u32(hold.period_us);
         }
         ServerMessage::Challenge(c) => {
             w.u8(2);
@@ -323,6 +363,21 @@ pub fn encode_server(message: &ServerMessage) -> Vec<u8> {
                 }
                 None => w.u8(0),
             }
+            write_checks(&mut w, checks);
+        }
+        ServerMessage::Mini { index, challenge, status } => {
+            w.u8(6);
+            w.u64(*index);
+            w.bytes(challenge);
+            w.u16(status.window_ms);
+            w.u16(status.fee_permille);
+            w.u32(status.overdue_ms);
+            w.u32(status.tags_received);
+            w.u16(status.last_latency_ms);
+        }
+        ServerMessage::MacroChecks { index, checks } => {
+            w.u8(7);
+            w.u32(*index);
             write_checks(&mut w, checks);
         }
         ServerMessage::Done { accepted, detail } => {
@@ -343,10 +398,26 @@ pub fn decode_server(data: &[u8]) -> WireResult<ServerMessage> {
         1 => {
             let seed = r.array::<32>()?;
             let block_count = r.u64()?;
+            let version = read_version(&mut r)?;
+            if version != PROTOCOL_VERSION {
+                return Ok(ServerMessage::Hello {
+                    version,
+                    seed,
+                    block_count,
+                    hold: HoldShape::default(),
+                });
+            }
+            let hold = HoldShape {
+                reads: r.u32()?,
+                mini_steps: r.u32()?,
+                macro_steps: r.u32()?,
+                period_us: r.u32()?,
+            };
             ServerMessage::Hello {
-                version: read_version(&mut r)?,
+                version,
                 seed,
                 block_count,
+                hold,
             }
         }
         2 => ServerMessage::Challenge(read_challenge(&mut r)?),
@@ -363,6 +434,21 @@ pub fn decode_server(data: &[u8]) -> WireResult<ServerMessage> {
                 checks: read_checks(&mut r)?,
             }
         }
+        6 => ServerMessage::Mini {
+            index: r.u64()?,
+            challenge: r.array::<32>()?,
+            status: HoldStatus {
+                window_ms: r.u16()?,
+                fee_permille: r.u16()?,
+                overdue_ms: r.u32()?,
+                tags_received: r.u32()?,
+                last_latency_ms: r.u16()?,
+            },
+        },
+        7 => ServerMessage::MacroChecks {
+            index: r.u32()?,
+            checks: read_checks(&mut r)?,
+        },
         4 => {
             let accepted = r.u8()? == 1;
             let n = r.len(MAX_TEXT)?;
@@ -393,6 +479,22 @@ pub fn encode_client(message: &ClientMessage) -> Vec<u8> {
             w.u32(*round);
             write_answer(&mut w, answer);
         }
+        ClientMessage::Tag { index, tag } => {
+            w.u8(4);
+            w.u64(*index);
+            w.bytes(tag);
+        }
+        ClientMessage::MacroCommit { index, commitment } => {
+            w.u8(5);
+            w.u32(*index);
+            w.bytes(&commitment.final_state);
+            w.bytes(&commitment.arena_root);
+        }
+        ClientMessage::MacroAnswer { index, answer } => {
+            w.u8(6);
+            w.u32(*index);
+            write_answer(&mut w, answer);
+        }
     }
     w.buf
 }
@@ -403,23 +505,28 @@ pub fn decode_client(data: &[u8]) -> WireResult<ClientMessage> {
     }
     let mut r = Reader { data, pos: 0 };
     let message = match r.u8()? {
-        1 => {
-            let round = r.u32()?;
-            let final_state: State = r.array::<STATE_BYTES>()?;
-            ClientMessage::Commit {
-                round,
-                commitment: Commitment {
-                    final_state,
-                    arena_root: r.array::<32>()?,
-                },
-            }
-        }
+        1 => ClientMessage::Commit {
+            round: r.u32()?,
+            commitment: read_commitment(&mut r)?,
+        },
         2 => ClientMessage::Answer {
             round: r.u32()?,
             answer: read_answer(&mut r)?,
         },
         3 => ClientMessage::Ready {
             version: read_version(&mut r)?,
+        },
+        4 => ClientMessage::Tag {
+            index: r.u64()?,
+            tag: r.array::<32>()?,
+        },
+        5 => ClientMessage::MacroCommit {
+            index: r.u32()?,
+            commitment: read_commitment(&mut r)?,
+        },
+        6 => ClientMessage::MacroAnswer {
+            index: r.u32()?,
+            answer: read_answer(&mut r)?,
         },
         _ => return Err("unknown client message".to_string()),
     };

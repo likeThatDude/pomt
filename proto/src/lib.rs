@@ -14,30 +14,30 @@ pub enum Mix {
 }
 
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
-struct CacheLineBlock(Block);
+#[repr(C, align(256))]
+struct AlignedNode([Block; 4]);
 
 #[derive(Clone)]
 pub struct Arena {
-    blocks: Vec<CacheLineBlock>,
+    storage: Vec<AlignedNode>,
     count: u64,
 }
 
 impl Arena {
     pub fn len(&self) -> usize {
-        self.blocks.len()
+        self.count as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.count == 0
     }
 
     pub fn block(&self, index: u64) -> &Block {
-        &self.blocks[index as usize].0
+        &self.blocks()[index as usize]
     }
 
     pub fn bytes(&self) -> usize {
-        self.blocks.len() * BLOCK_BYTES
+        self.count as usize * BLOCK_BYTES
     }
 
     pub fn block_count(&self) -> u64 {
@@ -45,20 +45,24 @@ impl Arena {
     }
 
     pub fn blocks(&self) -> &[Block] {
-        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const Block, self.blocks.len()) }
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr() as *const Block, self.count as usize) }
+    }
+
+    pub fn blocks_mut(&mut self) -> &mut [Block] {
+        unsafe { std::slice::from_raw_parts_mut(self.storage.as_mut_ptr() as *mut Block, self.count as usize) }
     }
 
     pub fn set_block(&mut self, index: u64, value: Block) {
-        self.blocks[index as usize].0 = value;
+        self.blocks_mut()[index as usize] = value;
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const u8, self.bytes()) }
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr() as *const u8, self.bytes()) }
     }
 
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         let len = self.bytes();
-        unsafe { std::slice::from_raw_parts_mut(self.blocks.as_mut_ptr() as *mut u8, len) }
+        unsafe { std::slice::from_raw_parts_mut(self.storage.as_mut_ptr() as *mut u8, len) }
     }
 }
 
@@ -94,7 +98,7 @@ fn hash_to_block(key: &Seed, parts: &[&[u8]]) -> Block {
 impl Arena {
     pub fn zeroed(block_count: u64) -> Arena {
         Arena {
-            blocks: vec![CacheLineBlock([0u8; BLOCK_BYTES]); block_count as usize],
+            storage: vec![AlignedNode([[0u8; BLOCK_BYTES]; 4]); (block_count as usize).div_ceil(4)],
             count: block_count,
         }
     }
@@ -116,18 +120,16 @@ pub fn fill_first_block(seed: &Seed) -> Block {
 
 pub fn fill_arena(seed: &Seed, log_blocks: u32) -> Arena {
     let count = 1usize << log_blocks;
-    let mut blocks: Vec<CacheLineBlock> = Vec::with_capacity(count);
-    blocks.push(CacheLineBlock(fill_first_block(seed)));
-    blocks.push(CacheLineBlock(fill_block(seed, 1, &blocks[0].0, &blocks[0].0)));
+    let mut arena = Arena::zeroed(count as u64);
+    let blocks = arena.blocks_mut();
+    blocks[0] = fill_first_block(seed);
+    let first = blocks[0];
+    blocks[1] = fill_block(seed, 1, &first, &first);
     for i in 2..count {
-        let reference = fill_reference(i as u64, &blocks[i - 2].0) as usize;
-        let block = fill_block(seed, i as u64, &blocks[i - 1].0, &blocks[reference].0);
-        blocks.push(CacheLineBlock(block));
+        let reference = fill_reference(i as u64, &blocks[i - 2]) as usize;
+        blocks[i] = fill_block(seed, i as u64, &blocks[i - 1], &blocks[reference]);
     }
-    Arena {
-        blocks,
-        count: count as u64,
-    }
+    arena
 }
 
 #[inline(always)]
@@ -332,6 +334,9 @@ pub fn step_core<'a>(
 
 pub const MAX_SWEEP_REFS: u32 = 8;
 pub const MAX_SESSION_READS: u32 = 16;
+pub const NODE_LINES: usize = 4;
+
+pub type Node = [Block; NODE_LINES];
 
 fn sweep_read_count(refs: u32) -> u32 {
     refs.min(MAX_SWEEP_REFS)
@@ -344,14 +349,22 @@ pub enum StepKind {
 }
 
 impl StepKind {
+    pub fn lines(&self) -> u64 {
+        match *self {
+            StepKind::Session { .. } => 1,
+            StepKind::Sweep { .. } => NODE_LINES as u64,
+        }
+    }
+
     pub fn window_start(&self) -> u64 {
         match *self {
-            StepKind::Session { start, .. } | StepKind::Sweep { start, .. } => start,
+            StepKind::Session { start, .. } => start,
+            StepKind::Sweep { start, .. } => start * NODE_LINES as u64,
         }
     }
 
     pub fn write_position(&self, step: u32, block_count: u64) -> u64 {
-        (self.window_start() + step as u64) % block_count
+        (self.window_start() + step as u64 * self.lines()) % block_count
     }
 
     pub fn reads_at(&self, step: u32) -> u32 {
@@ -366,9 +379,33 @@ impl StepKind {
             }
         }
     }
+
+    pub fn state_after(&self, written: &[Block]) -> Option<State> {
+        match *self {
+            StepKind::Session { .. } => written.first().map(state_after_write),
+            StepKind::Sweep { .. } => <&Node>::try_from(written).ok().map(state_after_node),
+        }
+    }
 }
 
-pub fn sweep_step_core<'a>(
+pub struct Written {
+    pub addr: u64,
+    pub len: usize,
+    pub old: Node,
+    pub new: Node,
+}
+
+impl Written {
+    pub fn old_lines(&self) -> &[Block] {
+        &self.old[..self.len]
+    }
+
+    pub fn new_lines(&self) -> &[Block] {
+        &self.new[..self.len]
+    }
+}
+
+pub fn sweep_line_step_core<'a>(
     state: &mut State,
     index: u64,
     refs: u32,
@@ -408,20 +445,182 @@ pub fn sweep_step_core<'a>(
     Some((index, old, new))
 }
 
+const NODE_TWEAK: u64 = 0x4e4f_4445_5f53_5431;
+const LINE_TWEAKS: [u64; NODE_LINES] = [
+    0x4c49_4e45_305f_7631,
+    0x4c49_4e45_315f_7631,
+    0x4c49_4e45_325f_7631,
+    0x4c49_4e45_335f_7631,
+];
+
+pub fn state_after_node(node: &Node) -> State {
+    let mut s = [0u64; 8];
+    for (k, line) in node.iter().enumerate() {
+        for (w, word) in s.iter_mut().enumerate() {
+            *word = word.wrapping_add(read_word(line, w).rotate_left(16 * k as u32 + 3));
+        }
+    }
+    s[7] ^= NODE_TWEAK;
+    permute_state(&mut s);
+    let mut state = [0u8; STATE_BYTES];
+    store_state(&mut state, &s);
+    state
+}
+
+#[inline(always)]
+fn line_turn(reference: usize, line: usize) -> u32 {
+    ((7 * reference + 1 + 13 * line) % 64) as u32
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn permute_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
+    permute_state(a);
+    permute_state(b);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn permute_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
+    use core::arch::wasm32::*;
+    #[inline(always)]
+    fn qr(s: &mut [v128; 8], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = i64x2_add(s[a], s[b]);
+        let t = v128_xor(s[d], s[a]);
+        s[d] = i32x4_shuffle::<1, 0, 3, 2>(t, t);
+        s[c] = i64x2_add(s[c], s[d]);
+        let t = v128_xor(s[b], s[c]);
+        s[b] = i8x16_shuffle::<5, 6, 7, 0, 1, 2, 3, 4, 13, 14, 15, 8, 9, 10, 11, 12>(t, t);
+        s[a] = i64x2_add(s[a], s[b]);
+        let t = v128_xor(s[d], s[a]);
+        s[d] = i8x16_shuffle::<6, 7, 0, 1, 2, 3, 4, 5, 14, 15, 8, 9, 10, 11, 12, 13>(t, t);
+        s[c] = i64x2_add(s[c], s[d]);
+        let t = v128_xor(s[b], s[c]);
+        s[b] = v128_or(u64x2_shr(t, 1), i64x2_shl(t, 63));
+    }
+    let mut s: [v128; 8] = std::array::from_fn(|w| u64x2(a[w], b[w]));
+    for _ in 0..2 {
+        qr(&mut s, 0, 1, 2, 3);
+        qr(&mut s, 4, 5, 6, 7);
+        qr(&mut s, 0, 5, 2, 7);
+        qr(&mut s, 4, 1, 6, 3);
+    }
+    for w in 0..8 {
+        a[w] = u64x2_extract_lane::<0>(s[w]);
+        b[w] = u64x2_extract_lane::<1>(s[w]);
+    }
+}
+
+pub fn node_step_core<'a>(
+    state: &mut State,
+    index: u64,
+    refs: u32,
+    key: u64,
+    mut read_node: impl FnMut(u64) -> Option<&'a [Block]>,
+    mut old_node: impl FnMut(u64) -> Option<Node>,
+) -> Option<(u64, Node, Node)> {
+    apply_round_key(state, key);
+    let words = load_state(state);
+    let mut sums = [[0u64; 8]; NODE_LINES];
+    if index > 0 && refs > 0 {
+        let count = sweep_read_count(refs) as usize;
+        let zero: &[Block] = &[[0u8; BLOCK_BYTES]; NODE_LINES];
+        let mut nodes: [&[Block]; MAX_SWEEP_REFS as usize] = [zero; MAX_SWEEP_REFS as usize];
+        for k in 0..count {
+            let node = read_node(reduce_to_range(words[k], index))?;
+            if node.len() != NODE_LINES {
+                return None;
+            }
+            nodes[k] = node;
+        }
+        let mut touched = 0u64;
+        for node in nodes.iter().take(count) {
+            for line in node.iter() {
+                touched ^= read_word(line, 0);
+            }
+        }
+        std::hint::black_box(touched);
+        for (r, node) in nodes.iter().take(count).enumerate() {
+            for (l, line) in node.iter().enumerate() {
+                let turn = line_turn(r, l);
+                for (w, acc) in sums[l].iter_mut().enumerate() {
+                    *acc = acc.wrapping_add(read_word(line, w).rotate_left(turn));
+                }
+            }
+        }
+    }
+    let mut digest = words;
+    for (l, sum) in sums.iter().enumerate() {
+        for (w, word) in digest.iter_mut().enumerate() {
+            *word ^= sum[w].rotate_left(16 * l as u32);
+        }
+    }
+    permute_state(&mut digest);
+    let old = old_node(index)?;
+    let mut new = [[0u8; BLOCK_BYTES]; NODE_LINES];
+    let mut x = [[0u64; 8]; NODE_LINES];
+    for l in 0..NODE_LINES {
+        for w in 0..8 {
+            x[l][w] = digest[w] ^ sums[l][w] ^ read_word(&old[l], w);
+        }
+        x[l][7] ^= LINE_TWEAKS[l];
+    }
+    let mut y = x;
+    {
+        let (first, second) = y.split_at_mut(2);
+        let (a, b) = first.split_at_mut(1);
+        permute_pair(&mut a[0], &mut b[0]);
+        let (c, d) = second.split_at_mut(1);
+        permute_pair(&mut c[0], &mut d[0]);
+    }
+    for l in 0..NODE_LINES {
+        for w in 0..8 {
+            y[l][w] ^= x[l][w];
+        }
+        store_state(&mut new[l], &y[l]);
+    }
+    *state = state_after_node(&new);
+    Some((index, old, new))
+}
+
 pub fn plan_step_core<'a>(
     kind: &StepKind,
     step: u32,
     state: &mut State,
     block_count: u64,
     key: u64,
-    read_value: impl FnMut(u64) -> Option<&'a Block>,
-    old_value: impl FnMut(u64) -> Option<Block>,
-) -> Option<(u64, Block, Block)> {
+    mut read_value: impl FnMut(u64, usize) -> Option<&'a [Block]>,
+    mut old_value: impl FnMut(u64, usize) -> Option<Node>,
+) -> Option<Written> {
     match *kind {
         StepKind::Session { reads, start } => {
-            step_core(state, block_count, reads, key, (start + step as u64) % block_count, read_value, old_value)
+            let w = (start + step as u64) % block_count;
+            let (addr, old, new) = step_core(
+                state,
+                block_count,
+                reads,
+                key,
+                w,
+                |a| read_value(a, 1).and_then(|lines| lines.first()),
+                |a| old_value(a, 1).map(|lines| lines[0]),
+            )?;
+            let mut written = Written { addr, len: 1, old: [[0u8; BLOCK_BYTES]; NODE_LINES], new: [[0u8; BLOCK_BYTES]; NODE_LINES] };
+            written.old[0] = old;
+            written.new[0] = new;
+            Some(written)
         }
-        StepKind::Sweep { refs, start } => sweep_step_core(state, start + step as u64, refs, key, read_value, old_value),
+        StepKind::Sweep { refs, start } => {
+            let lines = NODE_LINES as u64;
+            let (index, old, new) = node_step_core(
+                state,
+                start + step as u64,
+                refs,
+                key,
+                |node| read_value(node * lines, NODE_LINES),
+                |node| old_value(node * lines, NODE_LINES),
+            )?;
+            Some(Written { addr: index * lines, len: NODE_LINES, old, new })
+        }
     }
 }
 
@@ -442,12 +641,12 @@ pub fn run_steps_with_write(
     for _ in 0..steps {
         for _ in 0..reads {
             let addr = address_from(&state, 0, block_count);
-            let block = arena.blocks[addr as usize].0;
+            let block = arena.blocks()[addr as usize];
             mix_read(&mut state, &block, mix);
         }
         let w = address_from(&state, 1, block_count) as usize;
-        let old = arena.blocks[w].0;
-        arena.blocks[w].0 = write_block(&mut state, &old, mix, write_mix);
+        let old = arena.blocks()[w];
+        arena.blocks_mut()[w] = write_block(&mut state, &old, mix, write_mix);
     }
     state
 }
@@ -457,14 +656,14 @@ pub fn run_steps_interleaved(arenas: &mut [Arena], states: &mut [State], steps: 
         for _ in 0..reads {
             for (arena, state) in arenas.iter().zip(states.iter_mut()) {
                 let addr = address_from(state, 0, arena.count);
-                let block = arena.blocks[addr as usize].0;
+                let block = arena.blocks()[addr as usize];
                 mix_light(state, &block);
             }
         }
         for (arena, state) in arenas.iter_mut().zip(states.iter_mut()) {
             let w = address_from(state, 1, arena.count) as usize;
-            let old = arena.blocks[w].0;
-            arena.blocks[w].0 = write_light(state, &old);
+            let old = arena.blocks()[w];
+            arena.blocks_mut()[w] = write_light(state, &old);
         }
     }
 }
@@ -472,6 +671,9 @@ pub fn run_steps_interleaved(arenas: &mut [Arena], states: &mut [State], steps: 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod blake3x4;
 pub mod driver;
+pub mod hold;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hold_server;
 pub mod merkle;
 pub mod parallel;
 #[cfg(not(target_arch = "wasm32"))]
@@ -575,6 +777,167 @@ mod tests {
             *word = z ^ (z >> 31);
         }
         acc
+    }
+
+    fn random_node(counter: &mut u64) -> Node {
+        std::array::from_fn(|_| {
+            let words = pseudo_random_acc(counter);
+            let mut line = [0u8; BLOCK_BYTES];
+            for (w, word) in words.iter().enumerate() {
+                line[w * 8..w * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            line
+        })
+    }
+
+    fn random_state(counter: &mut u64) -> State {
+        random_node(counter)[0]
+    }
+
+    fn run_node(state: &State, index: u64, refs: &[Node], old: &Node) -> (Node, State) {
+        let mut s = *state;
+        let mut next = 0;
+        let (_, _, new) = node_step_core(
+            &mut s,
+            index,
+            refs.len() as u32,
+            0x1234,
+            |_| {
+                next += 1;
+                Some(&refs[next - 1][..])
+            },
+            |_| Some(*old),
+        )
+        .unwrap();
+        (new, s)
+    }
+
+    #[test]
+    fn node_step_reads_whole_nodes_at_uniform_addresses_below_the_index() -> () {
+        let mut counter = 77u64;
+        let refs: Vec<Node> = (0..8).map(|_| random_node(&mut counter)).collect();
+        for index in [1u64, 2, 3, 1000, 1 << 20] {
+            let mut s = random_state(&mut counter);
+            let mut seen = Vec::new();
+            node_step_core(&mut s, index, 8, 9, |a| { seen.push(a); Some(&refs[seen.len() - 1][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
+            assert_eq!(seen.len(), 8);
+            assert!(seen.iter().all(|&a| a < index), "index {index}: {seen:?}");
+        }
+        let mut s = random_state(&mut counter);
+        assert!(node_step_core(&mut s, 5, 8, 9, |_| Some(&refs[0][..3]), |_| Some([[0u8; 64]; 4])).is_none());
+        let mut s = random_state(&mut counter);
+        let mut reads = 0;
+        node_step_core(&mut s, 0, 8, 9, |_| { reads += 1; Some(&refs[0][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn node_refs_are_uniform_over_all_earlier_nodes() -> () {
+        let mut counter = 3u64;
+        let index = 1u64 << 20;
+        let refs = [[[0u8; 64]; 4]; 8];
+        let mut bins = vec![0u64; 64];
+        let mut near = 0u64;
+        let mut total = 0u64;
+        for _ in 0..20_000 {
+            let mut s = random_state(&mut counter);
+            node_step_core(&mut s, index, 8, 0, |a| {
+                bins[(a * 64 / index) as usize] += 1;
+                near += (a + 4096 >= index) as u64;
+                total += 1;
+                Some(&refs[0][..])
+            }, |_| Some([[0u8; 64]; 4])).unwrap();
+        }
+        let expected = total as f64 / 64.0;
+        let chi: f64 = bins.iter().map(|&n| (n as f64 - expected).powi(2) / expected).sum();
+        assert!(chi < 150.0, "chi squared {chi}");
+        assert!(near * 50 < total, "near {near} of {total}");
+    }
+
+    #[test]
+    fn every_input_bit_changes_every_written_line_and_the_next_state() -> () {
+        let mut counter = 5u64;
+        for _ in 0..20 {
+            let state = random_state(&mut counter);
+            let refs: Vec<Node> = (0..8).map(|_| random_node(&mut counter)).collect();
+            let old = random_node(&mut counter);
+            let (base, base_state) = run_node(&state, 1 << 20, &refs, &old);
+            let check = |new: &Node, next: &State, what: &str| {
+                for l in 0..NODE_LINES {
+                    assert_ne!(new[l], base[l], "{what}: line {l} unchanged");
+                }
+                assert_ne!(*next, base_state, "{what}: next state unchanged");
+            };
+            for r in 0..8 {
+                for l in 0..NODE_LINES {
+                    for bit in [0usize, 100, 511] {
+                        let mut changed = refs.clone();
+                        changed[r][l][bit / 8] ^= 1 << (bit % 8);
+                        let (new, next) = run_node(&state, 1 << 20, &changed, &old);
+                        check(&new, &next, &format!("ref {r} line {l} bit {bit}"));
+                    }
+                }
+            }
+            for bit in [64usize, 300, 511] {
+                let mut changed = state;
+                changed[bit / 8] ^= 1 << (bit % 8);
+                let (new, next) = run_node(&changed, 1 << 20, &refs, &old);
+                check(&new, &next, &format!("state bit {bit}"));
+            }
+            for l in 0..NODE_LINES {
+                let mut changed = old;
+                changed[l][7] ^= 0x80;
+                let (new, next) = run_node(&state, 1 << 20, &refs, &changed);
+                assert_ne!(new[l], base[l], "old line {l}");
+                assert_ne!(next, base_state, "old line {l}: next state");
+            }
+        }
+    }
+
+    #[test]
+    fn next_addresses_depend_on_every_bit_of_every_written_line() -> () {
+        let mut counter = 11u64;
+        let (mut unchanged, mut total) = (0u64, 0u64);
+        for _ in 0..50 {
+            let node = random_node(&mut counter);
+            let base = state_after_node(&node);
+            let base_addrs: Vec<u64> = (0..8).map(|k| reduce_to_range(read_word(&base, k), 1 << 20)).collect();
+            for l in 0..NODE_LINES {
+                for bit in 0..512 {
+                    let mut changed = node;
+                    changed[l][bit / 8] ^= 1 << (bit % 8);
+                    let next = state_after_node(&changed);
+                    for k in 0..8 {
+                        if reduce_to_range(read_word(&next, k), 1 << 20) == base_addrs[k] {
+                            unchanged += 1;
+                        }
+                        total += 1;
+                    }
+                }
+            }
+        }
+        assert!(unchanged * 100 < total, "unchanged {unchanged} of {total}");
+    }
+
+    #[test]
+    fn old_node_cannot_be_recovered_from_new_node_and_inputs() -> () {
+        let mut counter = 21u64;
+        for _ in 0..20 {
+            let state = random_state(&mut counter);
+            let refs: Vec<Node> = (0..4).map(|_| random_node(&mut counter)).collect();
+            let old = random_node(&mut counter);
+            let (new, _) = run_node(&state, 77, &refs, &old);
+            let (zero_new, _) = run_node(&state, 77, &refs, &[[0u8; 64]; 4]);
+            for l in 0..NODE_LINES {
+                let undone = inverse_permute(&new[l]);
+                let zero_undone = inverse_permute(&zero_new[l]);
+                let mut guess = [0u8; 64];
+                for k in 0..64 {
+                    guess[k] = undone[k] ^ zero_undone[k];
+                }
+                assert_ne!(guess, old[l], "line {l}");
+            }
+        }
     }
 
     #[test]

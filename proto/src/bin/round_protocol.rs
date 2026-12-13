@@ -15,7 +15,7 @@ fn main() {
     let chunks: u32 = std::env::args().nth(4).map(|v| v.parse().unwrap()).unwrap_or(16);
     let session_rounds: u32 = std::env::args().nth(5).map(|v| v.parse().unwrap()).unwrap_or(3);
     let sweep = SweepPlan {
-        chunk_steps: (block_count / chunks as u64) as u32,
+        chunk_steps: (block_count / 4 / chunks as u64) as u32,
         first_refs: 8,
         second_refs: 4,
     };

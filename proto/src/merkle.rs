@@ -12,18 +12,21 @@ fn zero_leaf_hash() -> Hash {
     *blake3::hash(b"new-pow empty leaf v1").as_bytes()
 }
 
+pub const LEAF_KEY: [u8; 32] = *b"pomt v4 arena leaf key, 256 B...";
+pub const MAX_LEAF_INDEX: u64 = 1 << 32;
+const BLAKE3_CHUNK_LEN: u64 = 1024;
+
 pub fn hash_leaf(index: u64, blocks: &[Block]) -> Hash {
     if is_zero_leaf(blocks) {
         return zero_leaf_hash();
     }
-    let mut input = [0u8; 9 + LEAF_BLOCKS * BLOCK_BYTES];
-    input[0] = b'L';
-    input[1..9].copy_from_slice(&index.to_le_bytes());
-    for (k, block) in blocks.iter().take(LEAF_BLOCKS).enumerate() {
-        input[9 + k * BLOCK_BYTES..9 + (k + 1) * BLOCK_BYTES].copy_from_slice(block);
+    use blake3::hazmat::HasherExt;
+    let mut hasher = blake3::Hasher::new_keyed(&LEAF_KEY);
+    hasher.set_input_offset((index % MAX_LEAF_INDEX) * BLAKE3_CHUNK_LEN);
+    for block in blocks.iter().take(LEAF_BLOCKS) {
+        hasher.update(block);
     }
-    let used = 9 + blocks.len().min(LEAF_BLOCKS) * BLOCK_BYTES;
-    *blake3::hash(&input[..used]).as_bytes()
+    hasher.finalize_non_root()
 }
 
 fn is_zero_leaf(blocks: &[Block]) -> bool {
@@ -33,7 +36,7 @@ fn is_zero_leaf(blocks: &[Block]) -> bool {
 pub fn hash_leaves_x4(indices: [u64; 4], blocks: [&[Block]; 4], out: &mut [Hash; 4]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if blocks.iter().all(|b| b.len() == LEAF_BLOCKS) {
-        crate::blake3x4::leaves(indices, blocks.map(|b| b.as_flattened().try_into().unwrap()), out);
+        crate::blake3x4::leaves(&LEAF_KEY, indices.map(|i| i % MAX_LEAF_INDEX), blocks.map(|b| b.as_flattened().try_into().unwrap()), out);
         for (hash, leaf) in out.iter_mut().zip(blocks) {
             if is_zero_leaf(leaf) {
                 *hash = zero_leaf_hash();
@@ -621,6 +624,116 @@ mod tests {
         hash_nodes_x4(std::array::from_fn(|k| &hashes[k]), std::array::from_fn(|k| &hashes[7 - k]), &mut nodes);
         for k in 0..4 {
             assert_eq!(nodes[k], hash_node(&hashes[k], &hashes[7 - k]));
+        }
+    }
+
+    const IV: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
+    const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+    fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(12);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(8);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(7);
+    }
+
+    fn spec_compress(cv: &[u32; 8], block: &[u8], counter: u64, flags: u32) -> [u32; 8] {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(cv);
+        v[8..12].copy_from_slice(&IV[..4]);
+        v[12] = counter as u32;
+        v[13] = (counter >> 32) as u32;
+        v[14] = 64;
+        v[15] = flags;
+        for round in 0..7 {
+            g(&mut v, 0, 4, 8, 12, m[0], m[1]);
+            g(&mut v, 1, 5, 9, 13, m[2], m[3]);
+            g(&mut v, 2, 6, 10, 14, m[4], m[5]);
+            g(&mut v, 3, 7, 11, 15, m[6], m[7]);
+            g(&mut v, 0, 5, 10, 15, m[8], m[9]);
+            g(&mut v, 1, 6, 11, 12, m[10], m[11]);
+            g(&mut v, 2, 7, 8, 13, m[12], m[13]);
+            g(&mut v, 3, 4, 9, 14, m[14], m[15]);
+            if round < 6 {
+                m = std::array::from_fn(|i| m[PERM[i]]);
+            }
+        }
+        std::array::from_fn(|i| v[i] ^ v[i + 8])
+    }
+
+    fn spec_leaf(index: u64, blocks: &[Block]) -> Hash {
+        let mut cv: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(LEAF_KEY[4 * i..4 * i + 4].try_into().unwrap()));
+        let keyed = 16;
+        for (k, block) in blocks.iter().enumerate() {
+            let flags = keyed | if k == 0 { 1 } else { 0 } | if k + 1 == blocks.len() { 2 } else { 0 };
+            cv = spec_compress(&cv, block, index, flags);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in cv.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn leaf_hash_is_four_keyed_compressions_with_the_leaf_index_as_counter() -> () {
+        for index in [0u64, 1, 2, 1000, (1 << 30) - 1, (1 << 32) - 1] {
+            let leaf = sample_leaf(index + 3);
+            assert_eq!(hash_leaf(index, &leaf), spec_leaf(index, &leaf), "index {index}");
+        }
+        let node = |left: &Hash, right: &Hash| {
+            let mut block = [0u8; 64];
+            block[..32].copy_from_slice(left);
+            block[32..].copy_from_slice(right);
+            let cv: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(NODE_KEY[4 * i..4 * i + 4].try_into().unwrap()));
+            let out = spec_compress(&cv, &block, 0, 16 | 1 | 2 | 8);
+            let mut hash = [0u8; 32];
+            for (i, word) in out.iter().enumerate() {
+                hash[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            hash
+        };
+        let (a, b) = (hash_leaf(1, &sample_leaf(1)), hash_leaf(2, &sample_leaf(2)));
+        assert_eq!(hash_node(&a, &b), node(&a, &b));
+    }
+
+    #[test]
+    fn leaf_hash_binds_index_content_and_domain() -> () {
+        let leaf = sample_leaf(9);
+        let base = hash_leaf(5, &leaf);
+        assert_ne!(hash_leaf(4, &leaf), base);
+        assert_ne!(hash_leaf(5 + (1 << 32), &leaf), hash_leaf(6, &leaf));
+        for line in 0..LEAF_BLOCKS {
+            for byte in [0usize, 31, 63] {
+                let mut changed = leaf.clone();
+                changed[line][byte] ^= 1;
+                assert_ne!(hash_leaf(5, &changed), base, "line {line} byte {byte}");
+            }
+        }
+        let mut swapped = leaf.clone();
+        swapped.swap(0, 1);
+        assert_ne!(hash_leaf(5, &swapped), base);
+        let flat = leaf.as_flattened();
+        let left: Hash = flat[..32].try_into().unwrap();
+        let right: Hash = flat[32..64].try_into().unwrap();
+        assert_ne!(hash_node(&left, &right), hash_leaf(0, &[leaf[0]]));
+        assert_ne!(hash_leaf(5, &leaf[..3]), base);
+        assert_eq!(hash_leaf(5, &[[0u8; BLOCK_BYTES]; LEAF_BLOCKS]), hash_leaf(6, &[[0u8; BLOCK_BYTES]; LEAF_BLOCKS]));
+    }
+
+    #[test]
+    fn leaf_hash_never_panics_on_wire_indices() -> () {
+        let leaf = sample_leaf(1);
+        for index in [u64::MAX, u64::MAX - 1, 1 << 54, (1 << 54) - 1, MAX_LEAF_INDEX, MAX_LEAF_INDEX + 1] {
+            let _ = hash_leaf(index, &leaf);
         }
     }
 
