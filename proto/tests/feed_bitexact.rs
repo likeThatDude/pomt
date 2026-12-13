@@ -318,6 +318,8 @@ enum Hasher {
     EveryOtherFillRound,
     Corrupt,
     SilentInHold,
+    SilentFirstFillRoundsRestarted,
+    SilentRestarted,
 }
 
 #[derive(Default)]
@@ -328,6 +330,7 @@ struct Run {
     forced: u32,
     early_minis: u32,
     lagging: bool,
+    restarts: u32,
     failures: u32,
 }
 
@@ -370,7 +373,15 @@ fn threaded_run(transcript: &Transcript, hasher: Hasher) -> Run {
     loop {
         while let Some(message) = driver.take_outgoing() {
             match decode_client(&message).unwrap() {
-                ClientMessage::Commit { .. } => run.fill.push((driver.last_feed, driver.last_wait_ms)),
+                ClientMessage::Commit { .. } => {
+                    run.fill.push((driver.last_feed, driver.last_wait_ms));
+                    let feed = driver.last_feed;
+                    let restarting = matches!(hasher, Hasher::SilentFirstFillRoundsRestarted | Hasher::SilentRestarted);
+                    if restarting && !driver.hasher_lagging && feed.delivered * 5 < feed.groups * 4 && run.restarts < 2 {
+                        driver.hasher_restarted();
+                        run.restarts += 1;
+                    }
+                }
                 ClientMessage::MacroCommit { .. } => run.hold.push(driver.last_feed),
                 _ => {}
             }
@@ -389,6 +400,8 @@ fn threaded_run(transcript: &Transcript, hasher: Hasher) -> Run {
                 Hasher::Silent => false,
                 Hasher::EveryOtherFillRound => in_hold || run.fill.len() % 2 == 0,
                 Hasher::SilentInHold => !in_hold,
+                Hasher::SilentFirstFillRoundsRestarted => in_hold || run.fill.len() >= 2,
+                Hasher::SilentRestarted => false,
             };
             state = if deliver {
                 deliver_queued(&mut driver, hasher == Hasher::Corrupt)
@@ -495,4 +508,22 @@ fn macro_commit_without_roots_goes_out_with_the_next_mini_and_hashes_the_rest_it
     let unhashed = run.hold.iter().filter(|feed| feed.sent > 0 && feed.delivered == 0).count();
     assert_eq!(unhashed, run.hold.len());
     assert_eq!(run.early_minis as usize + run.forced as usize, run.hold.len());
+}
+
+#[test]
+fn restarted_hasher_after_lagging_rounds_is_kept_and_sends_the_single_thread_bytes() {
+    let run = assert_same_bytes(Hasher::SilentFirstFillRoundsRestarted);
+    assert!(!run.lagging);
+    assert_eq!((run.restarts, run.forced), (2, 2));
+    assert!(run.fill[..2].iter().all(|(feed, _)| feed.delivered == 0));
+    assert!(run.fill[2..].iter().all(|(feed, _)| feed.groups > 0 && feed.delivered == feed.groups));
+    assert!(run.hold.iter().any(|feed| feed.delivered > 0));
+}
+
+#[test]
+fn hasher_silent_after_two_restarts_is_switched_off() {
+    let run = assert_same_bytes(Hasher::SilentRestarted);
+    assert!(run.lagging);
+    assert_eq!((run.restarts, run.forced), (2, 4));
+    assert!(run.fill[4..].iter().all(|(feed, _)| feed.groups == 0));
 }

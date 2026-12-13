@@ -177,7 +177,8 @@ hasherBox.onchange = () => localStorage.setItem("pow-setting-hasher", hasherBox.
 let hashing = null;
 function hashingText(h) {
   if (!h) return "—";
-  return h.on ? "работал" : `откат: ${h.reason}`;
+  const restarts = h.restarts ? `, перезапусков ${h.restarts}` : "";
+  return (h.on ? "работал" : `откат: ${h.reason}`) + restarts;
 }
 function hashedAsideText(h) {
   return h && h.groups ? `${h.hashedAside} из ${h.groups}` : "—";
@@ -434,7 +435,8 @@ document.getElementById("start").onclick = () => {
       drawPhaseStats("hold");
     } else if (m.type === "hashing") {
       const changed = !hashing || hashing.on !== m.on;
-      hashing = { on: m.on, reason: m.reason, hashedAside: m.hashedAside, groups: m.groups };
+      if (hashing && m.restarts > (hashing.restarts || 0)) write(`второй поток не отвечал и перезапущен (${m.restarts})`);
+      hashing = { on: m.on, reason: m.reason, hashedAside: m.hashedAside, groups: m.groups, restarts: m.restarts };
       if (changed) write(`хеширование во втором потоке: ${m.on ? "включено" : "откат: " + m.reason}`);
       if (phaseStats.fill.rounds) drawPhaseStats("fill");
     } else if (m.type === "macro") {

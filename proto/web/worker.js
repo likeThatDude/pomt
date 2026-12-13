@@ -40,13 +40,17 @@ async function run(url, module, useHasher) {
   let onHasherLost = (why) => {
     lostEarly = why;
   };
-  const hasher = useHasher ? createHasher("hasher.js", module, (...a) => onHasherRoots(...a), (why) => onHasherLost(why)) : null;
+  const onHasherRestart = () => {
+    if (api) api.pow_hasher_restarted();
+    postHashing();
+  };
+  const hasher = useHasher ? createHasher("hasher.js", module, (...a) => onHasherRoots(...a), (why) => onHasherLost(why), () => onHasherRestart()) : null;
   const hostHash = hasher ? hasher.importFn(() => api.memory) : () => 0;
   const { instance } = await WebAssembly.instantiate(wasmBytes, { env: { host_now_ms: () => performance.now(), host_hash_groups: hostHash } });
   api = instance.exports;
   if (hasher) api.pow_set_hasher(1);
   const hashing = { on: hasher !== null, reason: useHasher ? (hasher ? "" : "нет Worker") : "отключён", hashedAside: 0, groups: 0 };
-  const postHashing = () => post("hashing", { ...hashing });
+  const postHashing = () => post("hashing", { ...hashing, restarts: hasher ? hasher.stats.restarts : 0 });
   const dropHasher = (reason) => {
     if (!hashing.on) return;
     hashing.on = false;
@@ -96,6 +100,8 @@ async function run(url, module, useHasher) {
       }
       if (out[0] === 1) {
         if (api.pow_hasher_lagging() === 1) dropHasher("отставание");
+        else if (hashing.on && hasher.warming) api.pow_hasher_restarted();
+        else if (hashing.on && api.pow_last_feed(2) * 5 < api.pow_last_feed(0) * 4) hasher.restart();
         const computeMs = api.pow_last_steps_ms() + api.pow_last_wait_ms() + api.pow_last_commit_ms();
         lastCommit = { at: performance.now(), kind: "заполнение", round: fillChallenge.round, computeMs, deadline: fillChallenge.deadline };
         post("round", { round: fillChallenge.round, kind: "заполнение", steps: fillChallenge.steps, deadline: fillChallenge.deadline, computeMs, stepsMs: api.pow_last_steps_ms(), commitMs: api.pow_last_commit_ms(), waitMs: api.pow_last_wait_ms(), hashedAside: api.pow_last_feed(2), groups: api.pow_last_feed(0), memoryMb: api.pow_memory_mb() });

@@ -66,6 +66,13 @@ pub extern "C" fn pow_hasher_failures() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pow_hasher_restarted() {
+    if let Some(driver) = DRIVER.lock().unwrap().as_mut() {
+        driver.hasher_restarted();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pow_hasher_lagging() -> i32 {
     DRIVER.lock().unwrap().as_ref().is_some_and(|d| d.hasher_lagging) as i32
 }

@@ -135,6 +135,10 @@ impl ClientDriver {
         Ok(())
     }
 
+    pub fn hasher_restarted(&mut self) {
+        self.lag_strikes = 0;
+    }
+
     fn count_lag(&mut self) {
         let feed = self.last_feed;
         let lagging = feed.groups > 0 && feed.delivered * 5 < feed.groups * 4;

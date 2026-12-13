@@ -1,14 +1,12 @@
-function createHasher(hasherUrl, moduleUrl, onRoots, onLost) {
+function createHasher(hasherUrl, moduleUrl, onRoots, onLost, onRestart) {
   if (typeof Worker === "undefined") return null;
-  let worker;
-  try {
-    worker = new Worker(hasherUrl);
-  } catch (e) {
-    return null;
-  }
   const pool = [];
-  const stats = { chunks: 0, bytes: 0, copyMs: 0, hashMs: 0, inFlight: 0, inFlightBytes: 0, maxInFlightBytes: 0, dropped: 0, poolBytes: 0 };
+  const stats = { chunks: 0, bytes: 0, copyMs: 0, hashMs: 0, inFlight: 0, inFlightBytes: 0, maxInFlightBytes: 0, dropped: 0, poolBytes: 0, restarts: 0 };
   const MAX_IN_FLIGHT_BYTES = 48 << 20;
+  const SILENCE_MS = 1000;
+  const MAX_RESTARTS = 2;
+  let worker = null;
+  let warming = true;
   let lost = false;
   let lastActivity = performance.now();
   let watchdog = null;
@@ -16,28 +14,61 @@ function createHasher(hasherUrl, moduleUrl, onRoots, onLost) {
     if (lost) return;
     lost = true;
     clearInterval(watchdog);
-    worker.terminate();
+    if (worker) worker.terminate();
     onLost(why);
   };
-  worker.onmessage = (event) => {
-    const m = event.data;
-    if (m.error) return fail(m.error);
-    if (m.ready) return;
+  const spawn = () => {
+    const current = new Worker(hasherUrl);
+    current.onmessage = (event) => {
+      if (current !== worker) return;
+      const m = event.data;
+      if (m.error) return fail(m.error);
+      if (m.ready) {
+        warming = false;
+        return;
+      }
+      lastActivity = performance.now();
+      stats.inFlight -= 1;
+      stats.inFlightBytes -= m.len;
+      stats.hashMs += m.ms;
+      pool.push(m.buf);
+      if (!lost) onRoots(m.epoch, m.first, m.groups, new Uint8Array(m.roots));
+    };
+    current.onerror = (event) => {
+      if (event.preventDefault) event.preventDefault();
+      if (current === worker) fail("hasher worker error: " + (event.message || "unknown"));
+    };
+    current.onmessageerror = () => {
+      if (current === worker) fail("hasher message error");
+    };
+    current.postMessage({ module: moduleUrl });
+    return current;
+  };
+  const restart = () => {
+    if (lost || stats.restarts >= MAX_RESTARTS) return false;
+    worker.terminate();
+    warming = true;
+    stats.restarts += 1;
+    stats.inFlight = 0;
+    stats.inFlightBytes = 0;
     lastActivity = performance.now();
-    stats.inFlight -= 1;
-    stats.inFlightBytes -= m.len;
-    stats.hashMs += m.ms;
-    pool.push(m.buf);
-    if (!lost) onRoots(m.epoch, m.first, m.groups, new Uint8Array(m.roots));
+    try {
+      worker = spawn();
+    } catch (e) {
+      fail("hasher restart: " + String(e));
+      return false;
+    }
+    onRestart();
+    return true;
   };
-  worker.onerror = (event) => {
-    if (event.preventDefault) event.preventDefault();
-    fail("hasher worker error: " + (event.message || "unknown"));
-  };
-  worker.onmessageerror = () => fail("hasher message error");
-  worker.postMessage({ module: moduleUrl });
+  try {
+    worker = spawn();
+  } catch (e) {
+    return null;
+  }
   watchdog = setInterval(() => {
-    if (stats.inFlight > 0 && performance.now() - lastActivity > 400) fail("hasher timeout");
+    if (stats.inFlight === 0 || performance.now() - lastActivity <= SILENCE_MS) return;
+    if (!restart()) fail("hasher timeout");
   }, 100);
   const take = (len) => {
     for (let k = 0; k < pool.length; k++) {
@@ -49,6 +80,10 @@ function createHasher(hasherUrl, moduleUrl, onRoots, onLost) {
   };
   return {
     stats,
+    restart,
+    get warming() {
+      return warming;
+    },
     get lost() {
       return lost;
     },
