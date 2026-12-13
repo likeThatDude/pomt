@@ -456,6 +456,44 @@ impl HashTree {
     }
 }
 
+pub struct SliceLeaves<'a> {
+    pub first_leaf: u64,
+    pub blocks: &'a [Block],
+}
+
+impl SliceLeaves<'_> {
+    fn leaf(&self, index: u64) -> &[Block] {
+        let start = (index - self.first_leaf) as usize * LEAF_BLOCKS;
+        &self.blocks[start..start + LEAF_BLOCKS]
+    }
+}
+
+impl LeafHashes for SliceLeaves<'_> {
+    fn leaf_hash(&self, index: u64) -> Hash {
+        hash_leaf(index, self.leaf(index))
+    }
+
+    fn leaf_hashes_x4(&self, indices: [u64; 4], out: &mut [Hash; 4]) {
+        hash_leaves_x4(indices, indices.map(|i| self.leaf(i)), out);
+    }
+}
+
+pub fn group_roots_from_blocks(leaf_count: u64, base: usize, first_group: u64, blocks: &[Block], out: &mut Vec<Hash>) {
+    let leaves = SliceLeaves {
+        first_leaf: first_group << base,
+        blocks,
+    };
+    let groups = (blocks.len() / LEAF_BLOCKS).div_ceil(1 << base) as u64;
+    for g in first_group..first_group + groups {
+        out.push(subtree_root(leaf_count, base, g, &leaves));
+    }
+}
+
+pub fn group_roots_from_bytes(leaf_count: u64, base: usize, first_group: u64, bytes: &[u8], out: &mut Vec<Hash>) {
+    let (blocks, _) = bytes.as_chunks::<BLOCK_BYTES>();
+    group_roots_from_blocks(leaf_count, base, first_group, blocks, out);
+}
+
 pub fn leaf_blocks(arena: &Arena, leaf: u64) -> &[Block] {
     let start = leaf as usize * LEAF_BLOCKS;
     &arena.blocks()[start..start + LEAF_BLOCKS]
@@ -510,6 +548,15 @@ impl HashTree {
     }
 
     pub fn compute_overlay(&self, dirty_leaves: Vec<u64>, leaves: impl LeafHashes + Sync) -> Overlay {
+        self.compute_overlay_inner(dirty_leaves, leaves, |_| None)
+    }
+
+    fn compute_overlay_inner(
+        &self,
+        dirty_leaves: Vec<u64>,
+        leaves: impl LeafHashes + Sync,
+        known_group_root: impl Fn(u64) -> Option<Hash> + Sync,
+    ) -> Overlay {
         let mut groups: Vec<u64> = dirty_leaves.into_iter().map(|leaf| leaf >> self.base).collect();
         groups.sort_unstable();
         groups.dedup();
@@ -517,7 +564,7 @@ impl HashTree {
         levels.push(
             groups
                 .par_iter()
-                .map(|&g| (g, subtree_root(self.leaf_count, self.base, g, &leaves)))
+                .map(|&g| (g, known_group_root(g).unwrap_or_else(|| subtree_root(self.leaf_count, self.base, g, &leaves))))
                 .collect(),
         );
         for level in 1..self.levels.len() {
@@ -554,6 +601,19 @@ impl HashTree {
             levels.push(computed);
         }
         Overlay { levels }
+    }
+
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    pub fn compute_overlay_with(
+        &self,
+        dirty_leaves: Vec<u64>,
+        leaves: impl LeafHashes + Sync,
+        known_group_root: impl Fn(u64) -> Option<Hash> + Sync,
+    ) -> Overlay {
+        self.compute_overlay_inner(dirty_leaves, leaves, known_group_root)
     }
 
     pub fn node_after_overlay(&self, overlay: &Overlay, depth: usize, index: u64, leaves: &(impl LeafHashes + ?Sized)) -> Hash {

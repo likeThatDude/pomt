@@ -87,6 +87,7 @@ struct MacroWork {
     keys: Vec<u64>,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
+    feed: Option<crate::feed::HashFeed>,
 }
 
 pub struct HoldClient {
@@ -98,12 +99,14 @@ pub struct HoldClient {
     next_mini: u64,
     current: Option<MacroWork>,
     committed: Option<MacroWork>,
+    sink: Option<crate::feed::HashSink>,
+    pub last_feed: crate::feed::FeedStats,
 }
 
 impl HoldClient {
     pub fn from_fill(client: Client, seed: &Seed, params: HoldParams) -> Result<HoldClient, String> {
         params.validate()?;
-        let (arena, tree, state) = client.into_parts();
+        let (arena, tree, state, sink) = client.into_parts_with_sink();
         if arena.block_count() != params.block_count {
             return Err("hold parameters do not match the arena".to_string());
         }
@@ -116,6 +119,8 @@ impl HoldClient {
             next_mini: 0,
             current: None,
             committed: None,
+            sink,
+            last_feed: Default::default(),
         })
     }
 
@@ -132,6 +137,24 @@ impl HoldClient {
             w.as_ref().map_or(0, |w| w.old_blocks.capacity() * std::mem::size_of::<Block>() + w.overlay.as_ref().map_or(0, |o| o.bytes()))
         };
         self.arena.bytes() + self.tree.bytes() + work(&self.current) + work(&self.committed)
+    }
+
+    pub fn hashes_pending(&self) -> bool {
+        self.current.as_ref().and_then(|w| w.feed.as_ref()).is_some_and(|f| f.pending())
+    }
+
+    pub fn deliver_roots(&mut self, epoch: u32, first_group: u64, roots: &[Hash]) -> bool {
+        let (tree, arena) = (&self.tree, &self.arena);
+        let recompute = |g: u64| crate::merkle::subtree_root(tree.leaf_count(), tree.base(), g, &ArenaLeaves(arena));
+        self.current.as_mut().and_then(|w| w.feed.as_mut()).is_some_and(|f| f.deliver(epoch, first_group, roots, recompute))
+    }
+
+    pub fn hasher_failed(&self) -> bool {
+        self.current.as_ref().and_then(|w| w.feed.as_ref()).is_some_and(|f| f.poisoned())
+    }
+
+    pub fn drop_sink(&mut self) {
+        self.sink = None;
     }
 
     pub fn awaiting_answer(&self) -> Option<u64> {
@@ -161,6 +184,9 @@ impl HoldClient {
                 keys: Vec::with_capacity(per as usize),
                 old_blocks: Vec::with_capacity(params.macro_steps as usize),
                 overlay: None,
+                feed: self
+                    .sink
+                    .map(|sink| crate::feed::HashFeed::new(&write_window(&params.macro_plan(index), params.block_count), self.tree.base(), sink)),
             });
         }
         let work = self.current.as_mut().ok_or("no macro-round in progress")?;
@@ -186,8 +212,16 @@ impl HoldClient {
                 self.arena.set_block(written.addr + k as u64, *line);
             }
             work.old_blocks.extend_from_slice(written.old_lines());
+            if (j + 1) % (4 * crate::protocol::FEED_PUMP_STEPS) == 0 {
+                if let Some(feed) = work.feed.as_mut() {
+                    feed.pump(work.old_blocks.len() as u64, self.arena.as_bytes());
+                }
+            }
         }
         self.state = state;
+        if let Some(feed) = work.feed.as_mut() {
+            feed.pump(work.old_blocks.len() as u64, self.arena.as_bytes());
+        }
         let last = work.plan.kind.write_position(first + params.mini_steps - 1, block_count);
         let tag = tag_of(&self.tag_key, mini, self.arena.block(last));
         self.next_mini += 1;
@@ -202,9 +236,13 @@ impl HoldClient {
             return Err("previous macro-round not answered".to_string());
         }
         let mut work = self.current.take().unwrap();
-        let overlay = self
-            .tree
-            .compute_overlay(written_leaves(&work.plan, self.params.block_count), ArenaLeaves(&self.arena));
+        let feed = work.feed.take();
+        let overlay = self.tree.compute_overlay_with(
+            written_leaves(&work.plan, self.params.block_count),
+            ArenaLeaves(&self.arena),
+            |g| feed.as_ref().and_then(|f| f.root(g)),
+        );
+        self.last_feed = feed.map(|f| f.stats).unwrap_or_default();
         let commitment = Commitment {
             final_state: self.state,
             arena_root: self.tree.overlay_root(&overlay),

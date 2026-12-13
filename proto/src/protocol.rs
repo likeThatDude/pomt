@@ -203,7 +203,12 @@ pub struct Client {
     key: u64,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
+    sink: Option<crate::feed::HashSink>,
+    feed: Option<crate::feed::HashFeed>,
+    pub last_feed: crate::feed::FeedStats,
 }
+
+pub const FEED_PUMP_STEPS: u32 = 256;
 
 impl Client {
     pub fn new(seed: &Seed, block_count: u64) -> Client {
@@ -231,11 +236,40 @@ impl Client {
             key: 0,
             old_blocks: Vec::new(),
             overlay: None,
+            sink: None,
+            feed: None,
+            last_feed: Default::default(),
         }
+    }
+
+    pub fn set_sink(&mut self, sink: Option<crate::feed::HashSink>) {
+        self.sink = sink;
+    }
+
+    pub fn sink(&self) -> Option<crate::feed::HashSink> {
+        self.sink
+    }
+
+    pub fn hashes_pending(&self) -> bool {
+        self.feed.as_ref().is_some_and(|f| f.pending())
+    }
+
+    pub fn deliver_roots(&mut self, epoch: u32, first_group: u64, roots: &[Hash]) -> bool {
+        let (tree, arena) = (&self.tree, &self.arena);
+        let recompute = |g: u64| crate::merkle::subtree_root(tree.leaf_count(), tree.base(), g, &ArenaLeaves(arena));
+        self.feed.as_mut().is_some_and(|f| f.deliver(epoch, first_group, roots, recompute))
+    }
+
+    pub fn hasher_failed(&self) -> bool {
+        self.feed.as_ref().is_some_and(|f| f.poisoned())
     }
 
     pub fn arena_root(&self) -> Hash {
         self.tree.root()
+    }
+
+    pub fn into_parts_with_sink(self) -> (Arena, HashTree, State, Option<crate::feed::HashSink>) {
+        (self.arena, self.tree, self.state, self.sink)
     }
 
     pub fn into_parts(self) -> (Arena, HashTree, State) {
@@ -260,6 +294,7 @@ impl Client {
         self.old_blocks.clear();
         self.old_blocks.reserve(window_blocks(plan) as usize);
         let block_count = self.block_count();
+        self.feed = self.sink.map(|sink| crate::feed::HashFeed::new(&write_window(plan, block_count), self.tree.base(), sink));
         let mut state = self.start_state;
         for j in 0..plan.steps {
             let arena = &self.arena;
@@ -277,13 +312,20 @@ impl Client {
                 self.arena.set_block(written.addr + k as u64, *line);
             }
             self.old_blocks.extend_from_slice(written.old_lines());
+            if (j + 1) % FEED_PUMP_STEPS == 0 || j + 1 == plan.steps {
+                if let Some(feed) = self.feed.as_mut() {
+                    feed.pump(self.old_blocks.len() as u64, self.arena.as_bytes());
+                }
+            }
         }
         self.state = state;
     }
 
     pub fn commit(&mut self) -> Commitment {
         let dirty = written_leaves(&self.plan, self.block_count());
-        let overlay = self.tree.compute_overlay(dirty, ArenaLeaves(&self.arena));
+        let feed = self.feed.take();
+        let overlay = self.tree.compute_overlay_with(dirty, ArenaLeaves(&self.arena), |g| feed.as_ref().and_then(|f| f.root(g)));
+        self.last_feed = feed.map(|f| f.stats).unwrap_or_default();
         let commitment = Commitment {
             final_state: self.state,
             arena_root: self.tree.overlay_root(&overlay),

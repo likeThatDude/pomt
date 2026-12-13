@@ -19,7 +19,7 @@ document.getElementById("start").onclick = async () => {
   log(navigator.userAgent);
   try {
     const bytes = await (await fetch("./proto.wasm")).arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, { env: { host_now_ms: () => performance.now() } });
+    const { instance } = await WebAssembly.instantiate(bytes, { env: { host_now_ms: () => performance.now(), host_hash_groups: () => 0 } });
     const api = instance.exports;
     const logBlocks = 22;
     let t0 = performance.now();

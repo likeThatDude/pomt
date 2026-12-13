@@ -23,6 +23,14 @@ pub struct ClientDriver {
     minis: VecDeque<(u64, Seed)>,
     checks: Option<(u64, Vec<u32>)>,
     outgoing: VecDeque<Vec<u8>>,
+    sink: Option<crate::feed::HashSink>,
+    pending_fill_commit: Option<(u32, f64)>,
+    force_commit: bool,
+    lag_strikes: u32,
+    pub hasher_failures: u32,
+    pub hasher_lagging: bool,
+    pub last_wait_ms: f64,
+    pub last_feed: crate::feed::FeedStats,
     pub last_steps_ms: f64,
     pub last_commit_ms: f64,
     pub last_answer_ms: f64,
@@ -34,6 +42,50 @@ impl ClientDriver {
             clock: Some(clock),
             ..ClientDriver::default()
         }
+    }
+
+    pub fn set_sink(&mut self, sink: Option<crate::feed::HashSink>) {
+        self.sink = sink;
+        if sink.is_none() {
+            self.force_commit = true;
+            if let Some(fill) = self.fill.as_mut() {
+                fill.set_sink(None);
+            }
+            if let Some(hold) = self.hold.as_mut() {
+                hold.drop_sink();
+            }
+        }
+    }
+
+    pub fn force_commit(&mut self) {
+        self.force_commit = true;
+    }
+
+    pub fn waiting_for_hashes(&self) -> bool {
+        (self.pending_fill_commit.is_some() || self.hold.as_ref().is_some_and(|h| h.macro_complete() && h.awaiting_answer().is_none()))
+            && self.hashes_pending()
+    }
+
+    pub fn continue_ready(&self) -> bool {
+        self.has_work()
+    }
+
+    pub fn deliver_roots(&mut self, epoch: u32, first_group: u64, roots: &[crate::merkle::Hash]) -> DriverOutcome {
+        if let Some(fill) = self.fill.as_mut() {
+            fill.deliver_roots(epoch, first_group, roots);
+        } else if let Some(hold) = self.hold.as_mut() {
+            hold.deliver_roots(epoch, first_group, roots);
+        }
+        if self.fill.as_ref().is_some_and(Client::hasher_failed) || self.hold.as_ref().is_some_and(HoldClient::hasher_failed) {
+            self.hasher_failures += 1;
+            self.set_sink(None);
+        }
+        self.state()
+    }
+
+    fn hashes_pending(&self) -> bool {
+        !self.force_commit
+            && (self.fill.as_ref().is_some_and(Client::hashes_pending) || self.hold.as_ref().is_some_and(HoldClient::hashes_pending))
     }
 
     fn now(&self) -> f64 {
@@ -56,15 +108,41 @@ impl ClientDriver {
         let t0 = self.now();
         self.fill.as_mut().ok_or("fill round outside the fill phase")?.run_round(&round.plan, &round.challenge);
         let t1 = self.now();
-        let commitment = self.fill.as_mut().ok_or("fill round outside the fill phase")?.commit();
-        let t2 = self.now();
         self.last_steps_ms = t1 - t0;
-        self.last_commit_ms = t2 - t1;
-        self.send(&ClientMessage::Commit {
-            round: round.round,
-            commitment,
-        });
+        self.pending_fill_commit = Some((round.round, t1));
+        if !self.hashes_pending() {
+            self.commit_fill()?;
+        }
         Ok(())
+    }
+
+    fn commit_fill(&mut self) -> Result<(), String> {
+        let Some((round, steps_done)) = self.pending_fill_commit.take() else {
+            return Ok(());
+        };
+        let t1 = self.now();
+        let fill = self.fill.as_mut().ok_or("fill round outside the fill phase")?;
+        let commitment = fill.commit();
+        self.last_feed = fill.last_feed;
+        let t2 = self.now();
+        self.last_wait_ms = t1 - steps_done;
+        self.last_commit_ms = t2 - t1;
+        if self.sink.is_some() {
+            self.force_commit = false;
+            self.count_lag();
+        }
+        self.send(&ClientMessage::Commit { round, commitment });
+        Ok(())
+    }
+
+    fn count_lag(&mut self) {
+        let feed = self.last_feed;
+        let lagging = feed.groups > 0 && feed.delivered * 5 < feed.groups * 4;
+        self.lag_strikes = if lagging { self.lag_strikes + 1 } else { 0 };
+        if self.lag_strikes >= 2 {
+            self.hasher_lagging = true;
+            self.set_sink(None);
+        }
     }
 
     fn hold_client(&mut self) -> Result<&mut HoldClient, String> {
@@ -82,6 +160,11 @@ impl ClientDriver {
 
     fn can_commit(&self) -> bool {
         self.hold.as_ref().is_some_and(|h| h.macro_complete() && h.awaiting_answer().is_none())
+            && (!self.hashes_pending() || !self.minis.is_empty())
+    }
+
+    fn can_commit_fill(&self) -> bool {
+        self.pending_fill_commit.is_some() && !self.hashes_pending()
     }
 
     fn can_compute_mini(&self) -> bool {
@@ -89,7 +172,7 @@ impl ClientDriver {
     }
 
     fn has_work(&self) -> bool {
-        self.next_round.is_some() || self.can_answer() || self.can_commit() || self.can_compute_mini()
+        self.next_round.is_some() || self.can_commit_fill() || self.can_answer() || self.can_commit() || self.can_compute_mini()
     }
 
     fn state(&self) -> DriverOutcome {
@@ -111,8 +194,13 @@ impl ClientDriver {
 
     fn commit_macro(&mut self) -> Result<(), String> {
         let t0 = self.now();
-        let (index, commitment) = self.hold_client()?.commit()?;
+        let hold = self.hold_client()?;
+        let (index, commitment) = hold.commit()?;
+        self.last_feed = hold.last_feed;
         self.last_commit_ms = self.now() - t0;
+        if self.sink.is_some() {
+            self.force_commit = false;
+        }
         self.send(&ClientMessage::MacroCommit {
             index: index as u32,
             commitment,
@@ -121,6 +209,12 @@ impl ClientDriver {
     }
 
     pub fn continue_work(&mut self) -> Result<DriverOutcome, String> {
+        if self.pending_fill_commit.is_some() {
+            if self.can_commit_fill() {
+                self.commit_fill()?;
+            }
+            return Ok(self.state());
+        }
         if let Some(round) = self.next_round.take() {
             self.compute_round(&round)?;
             return Ok(self.state());
@@ -165,7 +259,9 @@ impl ClientDriver {
                 params.validate()?;
                 self.seed = seed;
                 self.params = Some(params);
-                self.fill = Some(Client::new(&seed, block_count));
+                let mut fill = Client::new(&seed, block_count);
+                fill.set_sink(self.sink);
+                self.fill = Some(fill);
                 self.send(&ClientMessage::Ready {
                     version: PROTOCOL_VERSION,
                 });
@@ -203,6 +299,7 @@ impl ClientDriver {
                 self.next_round = None;
                 self.minis.clear();
                 self.checks = None;
+                self.pending_fill_commit = None;
                 Ok(DriverOutcome::Finished { accepted, detail })
             }
         }

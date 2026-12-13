@@ -6,6 +6,86 @@ use crate::{Mix, WriteMix, fill_arena, run_steps_with_write, sweep_line_step_cor
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     fn host_now_ms() -> f64;
+    fn host_hash_groups(epoch: u32, first_group: u32, groups: u32, ptr: *const u8, len: u32, leaf_count: u32, base: u32) -> u32;
+}
+
+fn wasm_sink(c: &crate::feed::GroupChunk, bytes: &[u8]) -> bool {
+    unsafe { host_hash_groups(c.epoch, c.first_group as u32, c.groups, bytes.as_ptr(), bytes.len() as u32, c.leaf_count as u32, c.base) == 1 }
+}
+
+static HASHER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sink_now() -> Option<crate::feed::HashSink> {
+    HASHER_ON.load(std::sync::atomic::Ordering::Relaxed).then_some(wasm_sink as crate::feed::HashSink)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_set_hasher(on: u32) {
+    HASHER_ON.store(on != 0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(driver) = DRIVER.lock().unwrap().as_mut() {
+        driver.set_sink(sink_now());
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_force_commit() -> i32 {
+    match DRIVER.lock().unwrap().as_mut() {
+        Some(driver) => {
+            driver.force_commit();
+            (driver.continue_ready()) as i32
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_hash_result(epoch: u32, first_group: u32, groups: u32) -> i32 {
+    let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
+    let (roots, _) = inbox.as_chunks::<32>();
+    if roots.len() != groups as usize {
+        return 0;
+    }
+    match DRIVER.lock().unwrap().as_mut() {
+        Some(driver) => (driver.deliver_roots(epoch, first_group as u64, roots) == DriverOutcome::Busy) as i32,
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_hasher_groups(leaf_count: u32, base: u32, first_group: u32) -> u32 {
+    let inbox = INBOX.lock().unwrap();
+    let mut roots = Vec::new();
+    crate::merkle::group_roots_from_bytes(leaf_count as u64, base as usize, first_group as u64, &inbox, &mut roots);
+    *OUTBOX.lock().unwrap() = roots.as_flattened().to_vec();
+    roots.len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_hasher_failures() -> u32 {
+    DRIVER.lock().unwrap().as_ref().map_or(0, |d| d.hasher_failures)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_hasher_lagging() -> i32 {
+    DRIVER.lock().unwrap().as_ref().is_some_and(|d| d.hasher_lagging) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_waiting_hashes() -> i32 {
+    DRIVER.lock().unwrap().as_ref().is_some_and(ClientDriver::waiting_for_hashes) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_last_wait_ms() -> f64 {
+    DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| d.last_wait_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_last_feed(field: u32) -> f64 {
+    DRIVER.lock().unwrap().as_ref().map_or(0.0, |d| {
+        let f = d.last_feed;
+        [f.groups, f.sent, f.delivered, f.chunks, f.sent_bytes][field.min(4) as usize] as f64
+    })
 }
 
 fn browser_now_ms() -> f64 {
@@ -87,7 +167,13 @@ fn deliver(outcome: Result<DriverOutcome, String>, driver: &mut Option<ClientDri
 pub extern "C" fn pow_handle() -> i32 {
     let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
     let mut guard = DRIVER.lock().unwrap();
-    let outcome = guard.get_or_insert_with(|| ClientDriver::with_clock(browser_now_ms)).handle_server_bytes(&inbox);
+    let outcome = guard
+        .get_or_insert_with(|| {
+            let mut driver = ClientDriver::with_clock(browser_now_ms);
+            driver.set_sink(sink_now());
+            driver
+        })
+        .handle_server_bytes(&inbox);
     deliver(outcome, &mut guard)
 }
 

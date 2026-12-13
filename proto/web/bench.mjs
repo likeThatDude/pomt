@@ -1,7 +1,7 @@
 const MODES = ["ChaseOnly", "Light/Light", "Light/Blake3", "Blake3/Blake3"];
 
 export async function runWasmBench(wasmBytes, logBlocks, log) {
-  const { instance } = await WebAssembly.instantiate(wasmBytes, { env: { host_now_ms: () => performance.now() } });
+  const { instance } = await WebAssembly.instantiate(wasmBytes, { env: { host_now_ms: () => performance.now(), host_hash_groups: () => 0 } });
   const api = instance.exports;
   let t0 = performance.now();
   api.pow_fill(logBlocks);
