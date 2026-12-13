@@ -59,9 +59,9 @@ fn env_fraction(name: &str, default: f64) -> f64 {
 }
 
 fn hold_config() -> HoldConfig {
-    let mini_steps = env_number("MINI_STEPS", 10_000) as u32;
-    let macro_steps = env_number("MACRO_STEPS", 200_000) as u32;
-    let pace = env_number("PACE_PERCENT", 130) as f64 / 100.0;
+    let mini_steps = env_number("MINI_STEPS", 5_000) as u32;
+    let macro_steps = env_number("MACRO_STEPS", 100_000) as u32;
+    let pace = env_number("HOLD_PACE_PERCENT", 260) as f64 / 100.0;
     let slowest_ns = env_number("SESSION_SLOWEST_NS", 2250) as f64;
     let overhead_ms = env_number("HOLD_OVERHEAD_MS", 80) as f64;
     let minis_per_macro = (macro_steps / mini_steps.max(1)).max(1) as f64;
