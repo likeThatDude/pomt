@@ -237,7 +237,6 @@ fn pipeline_config() -> PipelineConfig {
             macro_steps: 1024,
             mini_steps: 128,
             random_checks: 3,
-            boundary_checks: 7,
             period_ms: 10.0,
             max_in_flight: 64,
             max_unverified_macros: 3,

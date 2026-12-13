@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use crate::hold::{HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
 use crate::merkle::{Hash, LEAF_BLOCKS, combine_level, multiproof_reaches_root, window_rewritten_nodes, window_roots};
@@ -13,7 +13,6 @@ pub struct HoldConfig {
     pub macro_steps: u32,
     pub mini_steps: u32,
     pub random_checks: usize,
-    pub boundary_checks: usize,
     pub period_ms: f64,
     pub max_in_flight: u64,
     pub max_unverified_macros: u64,
@@ -51,7 +50,7 @@ impl HoldConfig {
         if !(self.fee_per_s >= 0.0 && self.fee_per_s.is_finite() && self.fee_base_ms >= 0.0 && self.stretch_max >= 1.0 && self.hold_ms > 0.0) {
             return Err("fee must be non-negative, stretch at least 1 and hold time positive".to_string());
         }
-        if 2 + self.boundary_checks + self.random_checks > 256 {
+        if 2 + self.random_checks > 256 {
             return Err("at most 256 checks per macro-round fit in a message".to_string());
         }
         if self.max_in_flight == 0 || self.warmup_tags == 0 {
@@ -476,24 +475,11 @@ impl HoldServer {
     fn choose_checks(&mut self, fresh: &mut dyn FnMut() -> Seed) -> Vec<u32> {
         let mut random = || u64::from_le_bytes(fresh()[..8].try_into().unwrap());
         let macro_steps = self.params.macro_steps as u64;
-        let mini_steps = self.params.mini_steps as u64;
-        let per = self.params.minis_per_macro();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut out: Vec<u64> = Vec::new();
         for forced in [0, macro_steps - 1] {
             if seen.insert(forced) {
                 out.push(forced);
-            }
-        }
-        let boundaries = (per - 1).min(self.config.boundary_checks as u64);
-        let mut picked: BTreeSet<u64> = BTreeSet::new();
-        while (picked.len() as u64) < boundaries {
-            picked.insert(random() % (per - 1));
-        }
-        for position in picked {
-            let j = (position + 1) * mini_steps - 1;
-            if seen.insert(j) {
-                out.push(j);
             }
         }
         let target = (out.len() + self.config.random_checks).min(macro_steps as usize);

@@ -53,7 +53,7 @@ fn exit_of(vars: &[(&str, &str)]) -> Result<(Option<i32>, String), String> {
     }
 }
 
-fn assert_listens(vars: &[(&str, &str)]) {
+fn assert_listens(vars: &[(&str, &str)]) -> String {
     let port = free_port();
     let mut child = launch(port, vars);
     let stdout = child.stdout.take().unwrap();
@@ -61,19 +61,19 @@ fn assert_listens(vars: &[(&str, &str)]) {
     std::thread::spawn(move || {
         for text in BufReader::new(stdout).lines().map_while(Result::ok) {
             if text.starts_with("pow_server on") {
-                let _ = line.send(());
+                let _ = line.send(text);
             }
         }
     });
     let deadline = Instant::now() + START_LIMIT;
     let verdict = match banner.recv_timeout(START_LIMIT) {
         Err(_) => Err("no start banner".to_string()),
-        Ok(()) => loop {
+        Ok(text) => loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Err(format!("exited with {status}"));
             }
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                break Ok(());
+                break Ok(text);
             }
             if Instant::now() > deadline {
                 break Err("not listening".to_string());
@@ -84,14 +84,13 @@ fn assert_listens(vars: &[(&str, &str)]) {
     let mut stderr = String::new();
     let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
     let _ = child.wait();
-    if let Err(e) = verdict {
-        panic!("{vars:?}: {e}; stderr: {stderr}");
-    }
+    verdict.unwrap_or_else(|e| panic!("{vars:?}: {e}; stderr: {stderr}"))
 }
 
 #[test]
-fn production_defaults_start_and_listen() {
-    assert_listens(&[]);
+fn production_defaults_start_and_listen_with_seven_random_hold_checks() {
+    let banner = assert_listens(&[]);
+    assert!(banner.contains("macro-round 131072 steps, checks 2+7 random"), "{banner}");
 }
 
 #[test]
@@ -109,6 +108,7 @@ fn values_on_the_production_floor_start_and_listen() {
         ("PACE_PERCENT", "260"),
         ("PACE_ROUND_MS", "500"),
         ("PACE_BUDGET_MS", "6000"),
+        ("HOLD_RANDOM_CHECKS", "7"),
     ]);
 }
 
@@ -132,6 +132,7 @@ fn weakened_or_broken_settings_without_test_mode_refuse_to_start() {
         ("PACE_PERCENT", "261", "PACE_PERCENT is weaker than the production floor"),
         ("PACE_ROUND_MS", "501", "PACE_ROUND_MS is weaker than the production floor"),
         ("PACE_BUDGET_MS", "6001", "PACE_BUDGET_MS is weaker than the production floor"),
+        ("HOLD_RANDOM_CHECKS", "6", "HOLD_RANDOM_CHECKS is weaker than the production floor"),
         ("MINI_STEPS", "256", "mini-rounds per macro-round fit in a message"),
         ("ARENA_MB", "300", "block count must be a multiple of macro steps"),
         ("ARENA_MB", "0", "ARENA_MB must be positive"),

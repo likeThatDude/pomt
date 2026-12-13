@@ -24,7 +24,6 @@ fn hold_config(hold_ms: f64) -> HoldConfig {
         macro_steps: 512,
         mini_steps: 128,
         random_checks: 3,
-        boundary_checks: 2,
         period_ms: PERIOD_MS,
         max_in_flight: 64,
         max_unverified_macros: 3,

@@ -32,7 +32,6 @@ fn config() -> PipelineConfig {
             macro_steps: 1024,
             mini_steps: 128,
             random_checks: 3,
-            boundary_checks: 7,
             period_ms: PERIOD,
             max_in_flight: 64,
             max_unverified_macros: 3,
@@ -307,7 +306,7 @@ fn honest_phone_on_noisy_lte_is_accepted_and_answers_while_computing_the_next_ma
 }
 
 #[test]
-fn forged_tag_is_rejected_when_its_boundary_is_checked() {
+fn forged_tag_is_rejected() {
     let mut h = H::new(config(), 2);
     h.finish_fill();
     let outcome = play(
@@ -347,9 +346,8 @@ fn mini_round_precomputed_with_a_guessed_challenge_is_rejected() {
 }
 
 #[test]
-fn forged_tag_is_detected_whether_or_not_its_boundary_is_sampled() {
+fn forged_tag_is_detected_in_every_session() {
     let mut cfg = config();
-    cfg.hold.boundary_checks = 2;
     cfg.hold.hold_ms = 1.0;
     cfg.hold.stretch_max = 1e9;
     let runs = 120;

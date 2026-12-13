@@ -23,8 +23,7 @@ fn prod_config() -> HoldConfig {
         reads: 8,
         macro_steps,
         mini_steps: mini,
-        random_checks: env("AUDIT_RANDOM", 3.0) as usize,
-        boundary_checks: env("AUDIT_BOUNDARY", 4.0) as usize,
+        random_checks: env("AUDIT_RANDOM", 7.0) as usize,
         period_ms: 2.6 * mini as f64 * 2250e-6 + 80.0 / per,
         max_in_flight: 64,
         max_unverified_macros: 3,
@@ -490,13 +489,12 @@ fn f1_lazy_attack_sessions() {
     let honest = std::env::var("AUDIT_MODE").is_ok_and(|m| m == "honest");
     let cfg = prod_config();
     println!(
-        "mode={} blocks=2^{log_blocks} sessions={sessions} defer={defer}ms latency={latency}ms period={:.2}ms macro={} mini={} checks: random {} boundary {}",
+        "mode={} blocks=2^{log_blocks} sessions={sessions} defer={defer}ms latency={latency}ms period={:.2}ms macro={} mini={} checks: random {}",
         if honest { "honest" } else { "lazy" },
         cfg.period_ms,
         cfg.macro_steps,
         cfg.mini_steps,
-        cfg.random_checks,
-        cfg.boundary_checks
+        cfg.random_checks
     );
     let mut accepted = 0;
     for s in 0..sessions {

@@ -5,7 +5,7 @@ use proto::hold_server::{HoldConfig, HoldServer};
 use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, combine_level, hash_leaf};
 use proto::pipeline::ToClient;
 use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, write_window, written_before};
-use proto::{Block, Seed, State, fill_arena, plan_step_core};
+use proto::{Block, Seed, State, fill_arena, plan_step_core, state_after_write};
 use proto::protocol::lines_to_node;
 use proto::wire::{ClientMessage, decode_client, encode_client};
 
@@ -18,8 +18,7 @@ fn config() -> HoldConfig {
         reads: 8,
         macro_steps: 1024,
         mini_steps: 128,
-        random_checks: 3,
-        boundary_checks: 7,
+        random_checks: 7,
         period_ms: 10.0,
         max_in_flight: 64,
         max_unverified_macros: 3,
@@ -59,6 +58,7 @@ struct Sim {
     mode: Reads,
     trace: Option<Trace>,
     tag_root: Option<Box<dyn Fn(u64, Hash) -> Hash>>,
+    forge_step: Option<u32>,
 }
 
 impl Sim {
@@ -118,7 +118,12 @@ impl Sim {
                 |w, _| Some(lines_to_node(std::slice::from_ref(&arena[w as usize]))),
             )
             .unwrap();
-            self.arena[written.addr as usize] = written.new[0];
+            let mut new = written.new[0];
+            if self.forge_step == Some(j) {
+                new[0] ^= 1;
+                state = state_after_write(&new);
+            }
+            self.arena[written.addr as usize] = new;
             trace.reads.push(specs);
         }
         self.state = state;
@@ -234,6 +239,7 @@ fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
         mode,
         trace: None,
         tag_root: None,
+        forge_step: None,
     };
     (Run { server, sim, now: 0.0, fresh, inbox }, real)
 }
@@ -554,22 +560,67 @@ fn old_value_opened_on_the_new_side_is_rejected() {
     assert_rejected(r, "bad read or old value");
 }
 
-#[test]
-fn every_macro_round_gets_the_configured_number_of_distinct_checks() {
-    let cfg = config();
-    let (mut run, _) = start(Reads::Honest, cfg);
-    let mut seen = None;
-    let _ = play_macro0(&mut run, None, honest_commit, |t, c| {
-        seen = Some(c.to_vec());
+fn seeded_source(seed: u64) -> impl FnMut() -> Seed {
+    let mut n = 0u64;
+    move || {
+        n += 1;
+        *blake3::hash(&[seed.to_le_bytes(), n.to_le_bytes()].concat()).as_bytes()
+    }
+}
+
+fn checks_and_verdict(seed: u64, forge_step: Option<u32>) -> (Vec<u32>, Result<(), String>) {
+    let (mut run, _) = start(Reads::Honest, config());
+    run.fresh = Box::new(seeded_source(seed));
+    run.sim.forge_step = forge_step;
+    let mut seen = Vec::new();
+    let r = play_macro0(&mut run, None, honest_commit, |t, c| {
+        seen = c.to_vec();
         honest_answer(t, c)
     });
-    let checks = seen.expect("checks were sent");
-    let distinct: BTreeSet<u32> = checks.iter().copied().collect();
-    assert_eq!(distinct.len(), checks.len());
-    assert_eq!(checks.len(), 2 + cfg.boundary_checks.min(7) + cfg.random_checks);
-    let per = cfg.macro_steps / cfg.mini_steps;
-    let inner = checks.iter().filter(|&&j| j != 0 && (j + 1) % cfg.mini_steps != 0).count();
-    assert!(inner >= cfg.random_checks - 1, "random checks missing: {checks:?} ({per} mini-rounds)");
+    (seen, r)
+}
+
+#[test]
+fn macro_round_checks_are_first_last_and_seven_fresh_random_steps_anywhere() {
+    let mut sets = BTreeSet::new();
+    let mut mini_firsts = 0;
+    let mut mini_lasts = 0;
+    let mut inner = 0;
+    for seed in 0..200 {
+        let (checks, verdict) = checks_and_verdict(seed, None);
+        verdict.unwrap();
+        let distinct: BTreeSet<u32> = checks.iter().copied().collect();
+        assert_eq!(distinct.len(), 9, "seed {seed}: {checks:?}");
+        assert!(distinct.contains(&0) && distinct.contains(&1023), "seed {seed}: {checks:?}");
+        for &j in checks.iter().filter(|&&j| j != 0 && j != 1023) {
+            match j % 128 {
+                0 => mini_firsts += 1,
+                127 => mini_lasts += 1,
+                _ => inner += 1,
+            }
+        }
+        sets.insert(distinct);
+    }
+    assert_eq!(sets.len(), 200, "the same checks were chosen for different sessions");
+    assert_eq!(mini_firsts + mini_lasts + inner, 200 * 7);
+    assert!(mini_firsts > 0 && mini_lasts > 0, "first {mini_firsts}, last {mini_lasts} steps of mini-rounds never checked");
+}
+
+#[test]
+fn one_forged_step_inside_a_mini_round_is_caught_exactly_when_a_random_check_lands_on_it() {
+    let is_inner = |j: u32| j % 128 != 0 && j % 128 != 127;
+    let (seed, checks) = (0..50)
+        .map(|seed| (seed, checks_and_verdict(seed, None).0))
+        .find(|(_, checks)| checks.iter().any(|&j| is_inner(j)))
+        .unwrap();
+    let hit = *checks.iter().find(|&&j| is_inner(j)).unwrap();
+    let (forged_checks, verdict) = checks_and_verdict(seed, Some(hit));
+    assert_eq!(forged_checks, checks);
+    assert_rejected(verdict, &format!("macro-round 0: step {hit}: written block not in new arena root"));
+    let miss = (hit + 1..1023).find(|&j| is_inner(j) && !checks.contains(&j)).unwrap();
+    let (forged_checks, verdict) = checks_and_verdict(seed, Some(miss));
+    assert_eq!(forged_checks, checks);
+    assert_eq!(verdict, Ok(()), "forged step {miss} is not checked, so nothing else catches it");
 }
 
 fn invented_root(mini: u64) -> Hash {

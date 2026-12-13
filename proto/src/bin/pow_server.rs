@@ -71,8 +71,7 @@ fn hold_config() -> HoldConfig {
         reads: 8,
         macro_steps,
         mini_steps,
-        random_checks: env_number("HOLD_RANDOM_CHECKS", 3) as usize,
-        boundary_checks: env_number("BOUNDARY_CHECKS", 4) as usize,
+        random_checks: env_number("HOLD_RANDOM_CHECKS", 7) as usize,
         period_ms,
         max_in_flight: env_number("MAX_IN_FLIGHT", 64),
         max_unverified_macros: 3,
@@ -110,8 +109,7 @@ fn check_production_floor(c: &Config) -> Result<(), String> {
         ("PACE_PERCENT", c.pace_percent > 2 * 130),
         ("PACE_ROUND_MS", c.pace_round_ms > 2 * 250),
         ("PACE_BUDGET_MS", c.pace_budget_ms > 2 * 3000),
-        ("HOLD_RANDOM_CHECKS", h.random_checks < 3),
-        ("BOUNDARY_CHECKS", h.boundary_checks < 4),
+        ("HOLD_RANDOM_CHECKS", h.random_checks < 7),
         ("FEE", h.fee_per_s < 1.0),
         ("WINDOW_MAX_MS", h.window_max_ms > 300.0),
         ("STRETCH_MAX", h.stretch_max > 2.0),
@@ -471,7 +469,7 @@ async fn main() {
     tokio::task::spawn_blocking(move || sizes.into_iter().for_each(|b| { zero_arena_root(b); })).await.unwrap();
     let hold = config.hold;
     println!(
-        "pow_server on http://{} | protocol {PROTOCOL_VERSION} | arena {} MB | hold {:.0} s | fill chunk {} steps, checks 2+{}, pace {}% of {} ns + {} ms, budget {} ms | mini-round {} steps every {:.2} ms, macro-round {} steps, checks 2+{} boundary+{} random | window {:.0}..{:.0} ms, fee {:.2}/s, stretch {:.2}x, tag limit {:.0} ms",
+        "pow_server on http://{} | protocol {PROTOCOL_VERSION} | arena {} MB | hold {:.0} s | fill chunk {} steps, checks 2+{}, pace {}% of {} ns + {} ms, budget {} ms | mini-round {} steps every {:.2} ms, macro-round {} steps, checks 2+{} random | window {:.0}..{:.0} ms, fee {:.2}/s, stretch {:.2}x, tag limit {:.0} ms",
         config.bind,
         config.block_count * 64 >> 20,
         hold.hold_ms / 1000.0,
@@ -484,7 +482,6 @@ async fn main() {
         hold.mini_steps,
         hold.period_ms,
         hold.macro_steps,
-        hold.boundary_checks,
         hold.random_checks,
         hold.window_min_ms,
         hold.window_max_ms,
