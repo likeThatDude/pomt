@@ -1,4 +1,6 @@
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 
 use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
 use proto::hold_server::{HoldConfig, HoldServer};
@@ -43,6 +45,7 @@ enum Reads {
 }
 
 struct Trace {
+    index: u64,
     plan: RoundPlan,
     old: Vec<Block>,
     new: Vec<Block>,
@@ -53,6 +56,8 @@ struct Trace {
 struct Sim {
     arena: Vec<Block>,
     state: State,
+    prev_root: Hash,
+    prev_root_forge: Option<Box<dyn Fn(u64, Hash) -> Hash>>,
     params: HoldParams,
     tag_key: Seed,
     mode: Reads,
@@ -68,6 +73,7 @@ impl Sim {
         let position = mini % per;
         if position == 0 {
             self.trace = Some(Trace {
+                index: mini / per,
                 plan: p.macro_plan(mini / per),
                 old: self.arena.clone(),
                 new: Vec::new(),
@@ -77,8 +83,9 @@ impl Sim {
         }
         let trace = self.trace.as_mut().unwrap();
         let plan = trace.plan;
-        let key = mini_key(challenge, mini);
-        let mut state = mini_absorb(&self.state, challenge, mini);
+        let prev_root = self.prev_root_forge.as_ref().map_or(self.prev_root, |forge| forge(mini, self.prev_root));
+        let key = mini_key(challenge, mini, &prev_root);
+        let mut state = mini_absorb(&self.state, challenge, mini, &prev_root);
         let first = position as u32 * p.mini_steps;
         let window = write_window(&plan, BC);
         for j in first..first + p.mini_steps {
@@ -132,6 +139,7 @@ impl Sim {
             trace.final_state = self.state;
         }
         let root = mini_root(&p, &self.arena, mini / per, position);
+        self.prev_root = root;
         let root = self.tag_root.as_ref().map_or(root, |forge| forge(mini, root));
         tag_of_root(&self.tag_key, mini, &root)
     }
@@ -201,7 +209,7 @@ fn build_answer(t: &Trace, checks: &[u32], f: &Forge) -> Answer {
         |l| leaf(f.commit_new, l),
     );
     let params = config().params(BC);
-    window.minis = (0..params.minis_per_macro()).map(|pos| mini_root(&params, f.commit_new, 0, pos)).collect();
+    window.minis = (0..params.minis_per_macro()).map(|pos| mini_root(&params, f.commit_new, t.index, pos)).collect();
     Answer { steps, window, proofs }
 }
 
@@ -219,6 +227,7 @@ struct Run {
     now: f64,
     fresh: Box<dyn FnMut() -> Seed>,
     inbox: Vec<ToClient>,
+    later: Vec<ToClient>,
 }
 
 fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
@@ -234,6 +243,8 @@ fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
     let sim = Sim {
         arena: blocks,
         state: initial_state(&SEED),
+        prev_root: root,
+        prev_root_forge: None,
         params,
         tag_key: tag_key(&SEED),
         mode,
@@ -241,7 +252,7 @@ fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
         tag_root: None,
         forge_step: None,
     };
-    (Run { server, sim, now: 0.0, fresh, inbox }, real)
+    (Run { server, sim, now: 0.0, fresh, inbox, later: Vec::new() }, real)
 }
 
 fn done(out: &[ToClient]) -> Option<String> {
@@ -251,13 +262,16 @@ fn done(out: &[ToClient]) -> Option<String> {
     })
 }
 
-fn play_macro0(
+fn play_macro(
     run: &mut Run,
+    macro_index: u64,
     mut real: Option<&mut HoldClient>,
     commit: impl FnOnce(&Trace) -> Commitment,
     answer: impl FnOnce(&Trace, &[u32]) -> Answer,
 ) -> Result<(), String> {
     let per = run.sim.params.minis_per_macro();
+    let minis = macro_index * per..(macro_index + 1) * per;
+    run.inbox.append(&mut run.later);
     let mut tagged = 0;
     while tagged < per {
         let messages = std::mem::take(&mut run.inbox);
@@ -273,7 +287,8 @@ fn play_macro0(
         }
         for m in messages {
             if let ToClient::Mini { index, challenge, .. } = m {
-                if index >= per {
+                if !minis.contains(&index) {
+                    run.later.push(m);
                     continue;
                 }
                 let tag = run.sim.run_mini(index, &challenge);
@@ -297,7 +312,7 @@ fn play_macro0(
         assert_eq!(real_commitment.arena_root, commitment.arena_root);
         assert_eq!(real_commitment.final_state, commitment.final_state);
     }
-    let out = run.server.on_commit(0, commitment, run.now, &mut *run.fresh);
+    let out = run.server.on_commit(macro_index, commitment, run.now, &mut *run.fresh);
     let steps = out
         .iter()
         .find_map(|m| match m {
@@ -305,12 +320,15 @@ fn play_macro0(
             _ => None,
         })
         .ok_or_else(|| done(&out).unwrap_or_default())?;
-    let out = run.server.on_answer(0, &answer(trace, &steps), run.now, &mut *run.fresh);
+    if let Some(c) = real.as_deref_mut() {
+        c.answer(macro_index, &steps).unwrap();
+    }
+    let out = run.server.on_answer(macro_index, &answer(trace, &steps), run.now, &mut *run.fresh);
     if let Some(Err(e)) = run.server.outcome() {
         return Err(e.clone());
     }
-    let _ = out;
-    assert_eq!(run.server.verified_macros(), 1);
+    run.inbox.extend(out);
+    assert_eq!(run.server.verified_macros(), macro_index + 1);
     Ok(())
 }
 
@@ -327,7 +345,7 @@ fn honest_answer(t: &Trace, checks: &[u32]) -> Answer {
 
 fn verdict(mode: Reads, commit: impl FnOnce(&Trace) -> Commitment, answer: impl FnOnce(&Trace, &[u32]) -> Answer) -> Result<(), String> {
     let (mut run, _) = start(mode, config());
-    play_macro0(&mut run, None, commit, answer)
+    play_macro(&mut run, 0, None, commit, answer)
 }
 
 fn assert_rejected(r: Result<(), String>, needle: &str) {
@@ -348,7 +366,7 @@ fn outside_window_zeroed(t: &Trace) -> Vec<Block> {
 #[test]
 fn honest_model_matches_real_client_and_is_accepted() {
     let (mut run, mut real) = start(Reads::Honest, config());
-    play_macro0(&mut run, Some(&mut real), honest_commit, honest_answer).unwrap();
+    play_macro(&mut run, 0, Some(&mut real), honest_commit, honest_answer).unwrap();
 }
 
 #[test]
@@ -395,15 +413,21 @@ fn committed_last_block_differing_from_the_computed_one_is_rejected() {
         forged[w][0] ^= 1;
         forged
     };
-    let r = verdict(
-        Reads::Honest,
+    let mut forged_roots = Vec::new();
+    verdict(Reads::Honest, honest_commit, |t, c| {
+        forged_roots = mini_roots_of(&tamper(t));
+        honest_answer(t, c)
+    })
+    .unwrap();
+    let r = verdict_with_tag_roots(
+        move |mini, _| forged_roots[mini as usize],
         |t| Commitment { final_state: t.final_state, arena_root: tree(&tamper(t)).root() },
         |t, c| {
             let forged = tamper(t);
             build_answer(t, c, &Forge { commit_new: &forged, open_new: &forged, window_old_from_commit: false })
         },
     );
-    assert_rejected(r, "written block not in new arena root");
+    assert_rejected(r, "macro-round 0: step 1023: written block not in new arena root");
 }
 
 #[test]
@@ -513,8 +537,9 @@ fn old_openings_invented_outside_the_previous_root_are_rejected() {
             *b = [0x5a; 64];
         }
     }
-    let r = play_macro0(
+    let r = play_macro(
         &mut run,
+        0,
         None,
         |t| Commitment { final_state: t.final_state, arena_root: tree(&splice(&real_old, &t.new, &write_window(&t.plan, BC))).root() },
         |t, c| answer_with_invented_old(t, c, &real_old),
@@ -573,7 +598,7 @@ fn checks_and_verdict(seed: u64, forge_step: Option<u32>) -> (Vec<u32>, Result<(
     run.fresh = Box::new(seeded_source(seed));
     run.sim.forge_step = forge_step;
     let mut seen = Vec::new();
-    let r = play_macro0(&mut run, None, honest_commit, |t, c| {
+    let r = play_macro(&mut run, 0, None, honest_commit, |t, c| {
         seen = c.to_vec();
         honest_answer(t, c)
     });
@@ -645,7 +670,7 @@ fn verdict_with_tag_roots(
 ) -> Result<(), String> {
     let (mut run, _) = start(Reads::Honest, config());
     run.sim.tag_root = Some(Box::new(tag_root));
-    play_macro0(&mut run, None, commit, answer)
+    play_macro(&mut run, 0, None, commit, answer)
 }
 
 #[test]
@@ -779,5 +804,65 @@ fn honest_session_with_256_mini_rounds_per_macro_round_is_accepted_through_the_w
             other => panic!("answer did not survive the wire: {:?}", other.err()),
         }
     };
-    play_macro0(&mut run, Some(&mut real), honest_commit, through_wire).unwrap();
+    play_macro(&mut run, 0, Some(&mut real), honest_commit, through_wire).unwrap();
+}
+
+fn fresh_with_forced_checks(seed: u64, forced: Rc<RefCell<VecDeque<u32>>>) -> impl FnMut() -> Seed {
+    let mut base = seeded_source(seed);
+    move || match forced.borrow_mut().pop_front() {
+        Some(j) => {
+            let mut out = [0u8; 32];
+            out[..8].copy_from_slice(&(j as u64).to_le_bytes());
+            out
+        }
+        None => base(),
+    }
+}
+
+fn verdict_with_forged_prev_root(target_mini: u64, forged: Hash, checks: &[u32]) -> Result<(), String> {
+    let (mut run, _) = start(Reads::Honest, config());
+    let forced = Rc::new(RefCell::new(VecDeque::new()));
+    run.fresh = Box::new(fresh_with_forced_checks(3, forced.clone()));
+    run.sim.prev_root_forge = Some(Box::new(move |mini, real| if mini == target_mini { forged } else { real }));
+    let checks = checks.to_vec();
+    play_macro(
+        &mut run,
+        0,
+        None,
+        |t| {
+            forced.borrow_mut().extend(checks);
+            honest_commit(t)
+        },
+        honest_answer,
+    )
+}
+
+#[test]
+fn mini_round_started_without_the_previous_root_is_caught_by_any_check_inside_it() {
+    let inside: Vec<u32> = (384..512).collect();
+    for &j in &inside {
+        match verdict_with_forged_prev_root(3, [0u8; 32], &[j, 1, 2, 3, 4, 5, 6]) {
+            Err(e) => assert!(e.starts_with(&format!("macro-round 0: step {j}: ")), "check {j} rejected for another reason: {e}"),
+            Ok(()) => panic!("check {j} inside the forged mini-round accepted"),
+        }
+    }
+    assert_eq!(verdict_with_forged_prev_root(3, [0u8; 32], &[1, 2, 3, 4, 5, 6, 383]), Ok(()), "checks outside mini-round 3 see only honest steps");
+    assert_eq!(verdict_with_forged_prev_root(99, [0u8; 32], &[384, 450, 511, 1, 2, 3, 4]), Ok(()), "honest mini-round 3 checked inside");
+}
+
+#[test]
+fn first_mini_round_of_a_macro_round_keyed_without_the_last_root_of_the_previous_one_is_rejected() {
+    let (mut run, mut real) = start(Reads::Honest, config());
+    play_macro(&mut run, 0, Some(&mut real), honest_commit, honest_answer).unwrap();
+    play_macro(&mut run, 1, Some(&mut real), honest_commit, honest_answer).unwrap();
+
+    let (mut run, _) = start(Reads::Honest, config());
+    let fill_root = run.sim.prev_root;
+    run.sim.prev_root_forge = Some(Box::new(move |mini, real| if mini == 8 { fill_root } else { real }));
+    play_macro(&mut run, 0, None, honest_commit, honest_answer).unwrap();
+    let r = play_macro(&mut run, 1, None, honest_commit, honest_answer);
+    match r {
+        Err(e) => assert!(e.starts_with("macro-round 1: step 0: "), "rejected for another reason: {e}"),
+        Ok(()) => panic!("macro-round 1 keyed with the fill root accepted"),
+    }
 }

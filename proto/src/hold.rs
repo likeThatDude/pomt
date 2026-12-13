@@ -9,20 +9,22 @@ use crate::protocol::{
 };
 use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, plan_step_core, state_after_write};
 
-pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64) -> State {
+pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash) -> State {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt v3 mini absorb");
+    hasher.update(b"pomt v5 mini absorb");
     hasher.update(&mini.to_le_bytes());
+    hasher.update(prev_root);
     hasher.update(state);
     let mut out = [0u8; STATE_BYTES];
     hasher.finalize_xof().fill(&mut out);
     out
 }
 
-pub fn mini_key(challenge: &Seed, mini: u64) -> u64 {
+pub fn mini_key(challenge: &Seed, mini: u64, prev_root: &Hash) -> u64 {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt v3 mini key");
+    hasher.update(b"pomt v5 mini key");
     hasher.update(&mini.to_le_bytes());
+    hasher.update(prev_root);
     u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
@@ -113,6 +115,7 @@ struct MacroWork {
     plan: RoundPlan,
     first_mini: u64,
     start_state: State,
+    start_root: Hash,
     challenges: Vec<Seed>,
     keys: Vec<u64>,
     mini_roots: Vec<Hash>,
@@ -127,6 +130,7 @@ pub struct HoldClient {
     arena: Arena,
     tree: HashTree,
     state: State,
+    last_root: Hash,
     next_mini: u64,
     current: Option<MacroWork>,
     committed: Option<MacroWork>,
@@ -144,6 +148,7 @@ impl HoldClient {
         Ok(HoldClient {
             params,
             tag_key: tag_key(seed),
+            last_root: tree.root(),
             arena,
             tree,
             state,
@@ -211,6 +216,7 @@ impl HoldClient {
                 plan: params.macro_plan(index),
                 first_mini: mini,
                 start_state: self.state,
+                start_root: self.last_root,
                 challenges: Vec::with_capacity(per as usize),
                 keys: Vec::with_capacity(per as usize),
                 mini_roots: Vec::with_capacity(per as usize),
@@ -222,10 +228,10 @@ impl HoldClient {
             });
         }
         let work = self.current.as_mut().ok_or("no macro-round in progress")?;
-        let key = mini_key(challenge, mini);
+        let key = mini_key(challenge, mini, &self.last_root);
         work.challenges.push(*challenge);
         work.keys.push(key);
-        let mut state = mini_absorb(&self.state, challenge, mini);
+        let mut state = mini_absorb(&self.state, challenge, mini, &self.last_root);
         let block_count = params.block_count;
         let first = position as u32 * params.mini_steps;
         for j in first..first + params.mini_steps {
@@ -257,6 +263,7 @@ impl HoldClient {
         let node = params.mini_node(work.index, position);
         let root = crate::merkle::subtree_root(self.tree.leaf_count(), params.mini_depth(), node, &ArenaLeaves(&self.arena));
         work.mini_roots.push(root);
+        self.last_root = root;
         let tag = tag_of_root(&self.tag_key, mini, &root);
         self.next_mini += 1;
         Ok((mini, tag))
@@ -342,7 +349,8 @@ impl HoldClient {
                 Some(p) => state_after_write(after(p)),
             };
             if j % mini_steps == 0 {
-                state = mini_absorb(&state, &committed.challenges[position], mini);
+                let prev_root = if position == 0 { &committed.start_root } else { &committed.mini_roots[position - 1] };
+                state = mini_absorb(&state, &committed.challenges[position], mini, prev_root);
             }
             let mut addrs = Vec::with_capacity(committed.plan.kind.reads_at(j) as usize);
             plan_step_core(

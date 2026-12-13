@@ -75,6 +75,7 @@ struct HoldVerifier {
     tag_key: Seed,
     arena_root: Hash,
     final_state: State,
+    last_mini_root: Hash,
 }
 
 fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<&Block> {
@@ -85,7 +86,7 @@ fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<&Block
 }
 
 impl HoldVerifier {
-    fn verify_step(&self, record: &MacroRecord, commitment: &Commitment, proof: &StepProof) -> Result<(), String> {
+    fn verify_step(&self, record: &MacroRecord, commitment: &Commitment, minis: &[Hash], proof: &StepProof) -> Result<(), String> {
         let plan = &record.plan;
         let block_count = self.params.block_count;
         let mini_steps = self.params.mini_steps;
@@ -93,6 +94,7 @@ impl HoldVerifier {
         let position = (j / mini_steps) as usize;
         let mini = record.first_mini + position as u64;
         let challenge = record.challenges.get(position).ok_or("no challenge for step")?;
+        let prev_root = if position == 0 { &self.last_mini_root } else { minis.get(position - 1).ok_or("no mini-round root for step")? };
         let w = plan.kind.write_position(j, block_count);
         let mut state = match (&proof.before, j) {
             (None, 0) => self.final_state,
@@ -103,7 +105,7 @@ impl HoldVerifier {
             _ => return Err(format!("step {j}: bad previous state")),
         };
         if j % mini_steps == 0 {
-            state = mini_absorb(&state, challenge, mini);
+            state = mini_absorb(&state, challenge, mini, prev_root);
         }
         if proof.reads.len() != plan.kind.reads_at(j) as usize {
             return Err(format!("step {j}: wrong number of reads"));
@@ -115,7 +117,7 @@ impl HoldVerifier {
             j,
             &mut state,
             block_count,
-            mini_key(challenge, mini),
+            mini_key(challenge, mini, prev_root),
             |a, _| reads.next().and_then(|o| open_block(o, side_for(a), a)).map(std::slice::from_ref),
             |addr, _| open_block(&proof.old, TreeSide::Old, addr).map(|b| lines_to_node(std::slice::from_ref(b))),
         );
@@ -194,15 +196,16 @@ impl HoldVerifier {
         if !multiproof_reaches_root(&commitment.arena_root, leaves, &claims.new_arena, &answer.proofs.new_arena) {
             return Err("new openings not in new arena root".to_string());
         }
+        self.verify_tags(record, answer)?;
         for (proof, &j) in answer.steps.iter().zip(&record.checks) {
             if proof.index != j {
                 return Err("answer for wrong step".to_string());
             }
-            self.verify_step(record, commitment, proof)?;
+            self.verify_step(record, commitment, &answer.window.minis, proof)?;
         }
-        self.verify_tags(record, answer)?;
         self.arena_root = commitment.arena_root;
         self.final_state = commitment.final_state;
+        self.last_mini_root = *answer.window.minis.last().ok_or("no mini-round roots")?;
         Ok(())
     }
 }
@@ -241,6 +244,7 @@ impl HoldServer {
                 tag_key: tag_key(seed),
                 arena_root,
                 final_state,
+                last_mini_root: arena_root,
             },
             hold_start: now,
             released: 0,

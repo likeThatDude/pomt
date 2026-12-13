@@ -113,6 +113,7 @@ struct Pending {
     plan: RoundPlan,
     first_mini: u64,
     challenges: Vec<Seed>,
+    prev_roots: Vec<Hash>,
     x: Vec<Block>,
     b: Vec<Block>,
 }
@@ -144,6 +145,7 @@ struct Lazy {
     arena: Vec<Block>,
     arena_tree: Option<HashTree>,
     state: State,
+    last_root: Hash,
     pending: Vec<Pending>,
     forced: HashMap<u64, Block>,
     computed: Option<Computed>,
@@ -181,6 +183,7 @@ impl Lazy {
                 plan: self.p.macro_plan(index),
                 first_mini: g,
                 challenges: Vec::new(),
+                prev_roots: Vec::new(),
                 x: Vec::new(),
                 b: Vec::new(),
             });
@@ -191,7 +194,7 @@ impl Lazy {
         assert!(j % self.p.mini_steps != 0);
         let w = plan.kind.write_position(j, self.bc);
         let wp = plan.kind.write_position(j - 1, self.bc);
-        let key = mini_key(challenge, g);
+        let key = mini_key(challenge, g, &self.last_root);
         let mut attempt = 0u64;
         let (x, b) = loop {
             let x: Block = if attempt == 0 {
@@ -255,6 +258,7 @@ impl Lazy {
         };
         let pend = &mut self.pending[current_idx];
         pend.challenges.push(*challenge);
+        pend.prev_roots.push(self.last_root);
         pend.x.push(x);
         pend.b.push(b);
         self.forced.insert(wp, x);
@@ -265,7 +269,8 @@ impl Lazy {
         for (&a, v) in &self.forced {
             image[a as usize] = *v;
         }
-        tag_of_root(&self.tag_key, g, &mini_root(&self.p, &image, g / per, pos))
+        self.last_root = mini_root(&self.p, &image, g / per, pos);
+        tag_of_root(&self.tag_key, g, &self.last_root)
     }
 
     fn ready(&self) -> Option<&Pending> {
@@ -285,8 +290,8 @@ impl Lazy {
         for pos in 0..p.minis_per_macro() as usize {
             let g = pend.first_mini + pos as u64;
             let ch = pend.challenges[pos];
-            let key = mini_key(&ch, g);
-            state = mini_absorb(&state, &ch, g);
+            let key = mini_key(&ch, g, &pend.prev_roots[pos]);
+            state = mini_absorb(&state, &ch, g, &pend.prev_roots[pos]);
             let first = pos as u32 * p.mini_steps;
             let jk = first + p.mini_steps - 1;
             for j in first..first + p.mini_steps {
@@ -401,6 +406,7 @@ fn session(log_blocks: u32, salt: u64, honest: bool, defer_ms: f64, latency_ms: 
             arena: blocks,
             arena_tree: Some(t),
             state: initial_state(&seed),
+            last_root: root,
             pending: Vec::new(),
             forced: HashMap::new(),
             computed: None,
