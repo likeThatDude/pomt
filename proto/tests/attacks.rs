@@ -935,8 +935,9 @@ fn previous_node_with_a_partial_or_foreign_opening_is_rejected() -> () {
     step.before.as_mut().unwrap().blocks.truncate(3);
     assert!(verify_without_panic(&mut server, &answer).is_err());
     let (mut server, mut answer, _) = first_fill_answer();
-    let reads0 = answer.steps.iter().find(|p| p.index > 1).unwrap().reads[0].clone();
-    let step = answer.steps.iter_mut().find(|p| p.index > 1).unwrap();
+    let foreign = |p: &StepProof| p.index > 1 && p.reads.first().is_some_and(|r| r.leaf != p.before.as_ref().unwrap().leaf);
+    let reads0 = answer.steps.iter().find(|p| foreign(p)).unwrap().reads[0].clone();
+    let step = answer.steps.iter_mut().find(|p| foreign(p)).unwrap();
     step.before = Some(LeafOpening { side: TreeSide::New, ..reads0 });
     assert!(verify_without_panic(&mut server, &answer).is_err());
 }
