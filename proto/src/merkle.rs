@@ -9,10 +9,10 @@ pub type Hash = [u8; 32];
 pub const LEAF_BLOCKS: usize = 4;
 
 fn zero_leaf_hash() -> Hash {
-    *blake3::hash(b"new-pow empty leaf v1").as_bytes()
+    *blake3::hash(b"pomt empty leaf").as_bytes()
 }
 
-pub const LEAF_KEY: [u8; 32] = *b"pomt v4 arena leaf key, 256 B...";
+pub const LEAF_KEY: [u8; 32] = *b"pomt arena leaf key.............";
 pub const MAX_LEAF_INDEX: u64 = 1 << 32;
 const BLAKE3_CHUNK_LEN: u64 = 1024;
 
@@ -49,7 +49,7 @@ pub fn hash_leaves_x4(indices: [u64; 4], blocks: [&[Block]; 4], out: &mut [Hash;
     }
 }
 
-const NODE_KEY: [u8; 32] = *b"new-pow merkle node key, v1.....";
+const NODE_KEY: [u8; 32] = *b"pomt merkle node key............";
 
 pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
     let mut input = [0u8; 64];

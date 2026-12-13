@@ -11,7 +11,7 @@ use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, plan_step_core, st
 
 pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash) -> State {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt v5 mini absorb");
+    hasher.update(b"pomt mini absorb");
     hasher.update(&mini.to_le_bytes());
     hasher.update(prev_root);
     hasher.update(state);
@@ -22,29 +22,22 @@ pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash)
 
 pub fn mini_key(challenge: &Seed, mini: u64, prev_root: &Hash) -> u64 {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt v5 mini key");
+    hasher.update(b"pomt mini key");
     hasher.update(&mini.to_le_bytes());
     hasher.update(prev_root);
     u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
 pub fn tag_key(seed: &Seed) -> Seed {
-    blake3::derive_key("pomt v3 tag key", seed)
+    blake3::derive_key("pomt tag key", seed)
 }
 
 /// Tag of a mini-round: binds the root of the subtree of all leaves the mini-round wrote.
 pub fn tag_of_root(key: &Seed, mini: u64, root: &Hash) -> Hash {
     let mut hasher = blake3::Hasher::new_keyed(key);
-    hasher.update(b"pomt v5 mini root");
+    hasher.update(b"pomt mini root");
     hasher.update(&mini.to_le_bytes());
     hasher.update(root);
-    *hasher.finalize().as_bytes()
-}
-
-pub fn tag_of(key: &Seed, mini: u64, block: &Block) -> Hash {
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    hasher.update(&mini.to_le_bytes());
-    hasher.update(block);
     *hasher.finalize().as_bytes()
 }
 

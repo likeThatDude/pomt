@@ -327,7 +327,7 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
         transcript.update(&commitment.final_state);
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "74b5610fd8b9b2653ed717ca112bf1e4cee4fabe7606dc50fe5bdfb5ad129eaf");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "27c6a8e129f4345f0110afd1f8a8f32072eaf56ccfb93eb0f0822555646ee9b8");
 }
 
 #[test]
@@ -434,6 +434,25 @@ fn commitment_with_wrong_final_state_is_rejected() -> () {
     commitment.final_state[0] ^= 1;
     let checks = server.accept_commitment(commitment, 16);
     assert_eq!(server.verify(&client.answer(&checks)), Err("last step does not match final state".to_string()));
+}
+
+#[test]
+fn fill_answer_carrying_a_mini_round_root_is_rejected() -> () {
+    let honest = |client: &mut Client, server: &mut ServerSession| {
+        let challenge = challenge_for(0);
+        let plan = server.begin_round(&challenge).unwrap();
+        client.run_round(&plan, &challenge);
+        let checks = server.accept_commitment(client.commit(), 16);
+        client.answer(&checks)
+    };
+    let (mut client, mut server) = start_session();
+    let answer = honest(&mut client, &mut server);
+    assert!(answer.window.minis.is_empty());
+    assert_eq!(server.verify(&answer), Ok(()));
+    let (mut client, mut server) = start_session();
+    let mut answer = honest(&mut client, &mut server);
+    answer.window.minis.push([7; 32]);
+    assert_eq!(server.verify(&answer), Err("fill answer must not carry mini-round roots".to_string()));
 }
 
 #[test]
