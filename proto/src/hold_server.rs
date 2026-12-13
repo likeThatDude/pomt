@@ -369,6 +369,9 @@ impl HoldServer {
 
     pub fn release_due(&mut self, now: f64, fresh: &mut dyn FnMut() -> Seed) -> Vec<ToClient> {
         let mut out = Vec::new();
+        if self.outcome.is_some() {
+            return out;
+        }
         while self.nominal_release(self.released) <= now && !self.release_blocked() {
             let index = self.released;
             let macro_index = self.macro_of(index);
@@ -468,6 +471,9 @@ impl HoldServer {
     }
 
     pub fn on_tag(&mut self, index: u64, tag: Hash, now: f64, fresh: &mut dyn FnMut() -> Seed) -> Vec<ToClient> {
+        if self.outcome.is_some() {
+            return Vec::new();
+        }
         if index != self.next_tag {
             return self.fail(format!("tag for mini-round {index}, expected {}", self.next_tag));
         }
@@ -502,6 +508,9 @@ impl HoldServer {
     }
 
     pub fn on_commit(&mut self, index: u64, commitment: Commitment, now: f64, fresh: &mut dyn FnMut() -> Seed) -> Vec<ToClient> {
+        if self.outcome.is_some() {
+            return Vec::new();
+        }
         if index != self.next_commit {
             return self.fail(format!("commitment for macro-round {index}, expected {}", self.next_commit));
         }
@@ -525,6 +534,9 @@ impl HoldServer {
     }
 
     pub fn on_answer(&mut self, index: u64, answer: &Answer, now: f64, fresh: &mut dyn FnMut() -> Seed) -> Vec<ToClient> {
+        if self.outcome.is_some() {
+            return Vec::new();
+        }
         let Some((pending, _)) = self.pending_answer else {
             return self.fail("answer without checks".to_string());
         };
@@ -545,7 +557,7 @@ impl HoldServer {
     }
 
     fn accept_if_credited(&mut self, now: f64) -> Option<Vec<ToClient>> {
-        if self.credited_ms(now) < self.required_ms() {
+        if self.outcome.is_some() || self.credited_ms(now) < self.required_ms() {
             return None;
         }
         let detail = format!(
