@@ -10,7 +10,7 @@ use proto::protocol::{
     initial_state, write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
-use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key};
+use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_node};
 use proto::protocol::lines_to_node;
 
 const BLOCKS: u64 = 3000;
@@ -56,6 +56,14 @@ fn count_accepted_rounds(rounds: u32, mut play: impl FnMut(u32) -> Result<(), St
     accepted
 }
 
+#[derive(Clone, Copy)]
+struct Chain {
+    cut: u32,
+    end: u32,
+    start: State,
+    key: u64,
+}
+
 struct Attacker {
     arena: Arena,
     honest_reads: bool,
@@ -64,6 +72,7 @@ struct Attacker {
     garbage_window: bool,
     substitute_reads: bool,
     forge_line: Option<(u32, usize)>,
+    chain: Option<Chain>,
     end_arena: Option<Arena>,
     final_state: State,
     start_state: State,
@@ -82,6 +91,7 @@ impl Attacker {
             garbage_window: false,
             substitute_reads: false,
             forge_line: None,
+            chain: None,
             end_arena: None,
             final_state: initial_state(seed),
             start_state: initial_state(seed),
@@ -135,12 +145,16 @@ impl Attacker {
         let mut state = self.start_state;
         for j in 0..plan.steps {
             let source = if self.honest_reads { &working } else { &self.arena };
+            if let Some(chain) = self.chain.filter(|c| c.cut == j) {
+                state = chain.start;
+            }
+            let key = self.chain.filter(|c| (c.cut..=c.end).contains(&j)).map_or(self.key, |c| c.key);
             let written = plan_step_core(
                 &plan.kind,
                 j,
                 &mut state,
                 BLOCKS,
-                self.key,
+                key,
                 |a, len| {
                     let read_source = if self.written_now(a, j) { &working } else { &self.arena };
                     let a = self.read_addr(a) as usize;
@@ -1028,4 +1042,65 @@ fn fill_old_value_opened_on_the_new_side_is_rejected() -> () {
         answer.steps[k].old = answer.steps[k].after.clone();
     });
     assert!(r.as_ref().is_err_and(|e| e.contains("bad read or old value")), "{r:?}");
+}
+
+const SHORT_SWEEP: SweepPlan = SweepPlan {
+    chunk_steps: 16,
+    first_refs: 8,
+    second_refs: 4,
+};
+const SHORT_LAST: u32 = SHORT_SWEEP.chunk_steps - 1;
+
+fn chain_from_invented_node(cut: u32, end: u32, key: u64) -> Chain {
+    Chain {
+        cut,
+        end,
+        start: state_after_node(&[[0x33; 64]; 4]),
+        key,
+    }
+}
+
+fn first_short_round_checked_at(steps: [u32; 3], chain: Option<Chain>) -> Result<(), String> {
+    let wanted: BTreeSet<u32> = steps.into_iter().collect();
+    for _ in 0..10_000 {
+        let mut server = ServerSession::new(BLOCKS, READS, STEPS, SHORT_SWEEP).unwrap();
+        let mut attacker = honest_attacker(&server.seed());
+        attacker.chain = chain;
+        let challenge = challenge_for(0);
+        let plan = server.begin_round(&challenge)?;
+        let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 1);
+        if checks.steps.iter().copied().collect::<BTreeSet<u32>>() == wanted {
+            return server.verify(&attacker.answer(&checks));
+        }
+    }
+    panic!("server never drew checks {steps:?}");
+}
+
+#[test]
+fn honest_fill_round_is_accepted_with_exact_checks() -> () {
+    for step in [1, 2, SHORT_LAST / 2, SHORT_LAST - 1] {
+        assert_eq!(first_short_round_checked_at([0, step, SHORT_LAST], None), Ok(()), "step {step}");
+    }
+}
+
+#[test]
+fn fill_chain_prepared_with_another_round_number_is_rejected_at_every_checked_step() -> () {
+    let other_key = round_key(&challenge_for(1));
+    let cases = [
+        (1, SHORT_LAST - 1, 2, [0, 2, SHORT_LAST]),
+        (1, SHORT_LAST - 1, SHORT_LAST / 2, [0, SHORT_LAST / 2, SHORT_LAST]),
+        (1, SHORT_LAST - 1, SHORT_LAST - 1, [0, SHORT_LAST - 1, SHORT_LAST]),
+        (2, SHORT_LAST, SHORT_LAST, [0, 1, SHORT_LAST]),
+    ];
+    for (cut, end, step, checks) in cases {
+        let verdict = first_short_round_checked_at(checks, Some(chain_from_invented_node(cut, end, other_key)));
+        assert_eq!(verdict, Err(format!("step {step}: written block not in new arena root")), "step {step}");
+    }
+}
+
+#[test]
+fn fill_chain_with_the_right_round_number_from_an_invented_node_is_rejected_at_the_cut() -> () {
+    let key = round_key(&challenge_for(0));
+    let verdict = first_short_round_checked_at([0, 1, SHORT_LAST], Some(chain_from_invented_node(1, SHORT_LAST - 1, key)));
+    assert_eq!(verdict, Err("step 1: written block not in new arena root".to_string()));
 }
