@@ -327,7 +327,7 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
         transcript.update(&commitment.final_state);
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "27c6a8e129f4345f0110afd1f8a8f32072eaf56ccfb93eb0f0822555646ee9b8");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "6ae5d433b5daef0f74857cd59127b15adb4fb4a6ff4c2408537c74f3506d0cd1");
 }
 
 #[test]

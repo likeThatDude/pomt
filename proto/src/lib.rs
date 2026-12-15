@@ -204,8 +204,7 @@ fn mix_light(state: &mut State, block: &Block) {
 }
 
 pub fn round_key(challenge: &Seed) -> u64 {
-    let hash = blake3::keyed_hash(challenge, b"pomt round key");
-    read_word(hash.as_bytes(), 0)
+    read_word(challenge, 0)
 }
 
 #[inline(always)]
