@@ -9,31 +9,35 @@ use crate::protocol::{
 };
 use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, plan_step_core, state_after_write};
 
-pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64) -> State {
+pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash) -> State {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt v3 mini absorb");
+    hasher.update(b"pomt mini absorb");
     hasher.update(&mini.to_le_bytes());
+    hasher.update(prev_root);
     hasher.update(state);
     let mut out = [0u8; STATE_BYTES];
     hasher.finalize_xof().fill(&mut out);
     out
 }
 
-pub fn mini_key(challenge: &Seed, mini: u64) -> u64 {
+pub fn mini_key(challenge: &Seed, mini: u64, prev_root: &Hash) -> u64 {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt v3 mini key");
+    hasher.update(b"pomt mini key");
     hasher.update(&mini.to_le_bytes());
+    hasher.update(prev_root);
     u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
 pub fn tag_key(seed: &Seed) -> Seed {
-    blake3::derive_key("pomt v3 tag key", seed)
+    blake3::derive_key("pomt tag key", seed)
 }
 
-pub fn tag_of(key: &Seed, mini: u64, block: &Block) -> Hash {
+/// Tag of a mini-round: binds the root of the subtree of all leaves the mini-round wrote.
+pub fn tag_of_root(key: &Seed, mini: u64, root: &Hash) -> Hash {
     let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(b"pomt mini root");
     hasher.update(&mini.to_le_bytes());
-    hasher.update(block);
+    hasher.update(root);
     *hasher.finalize().as_bytes()
 }
 
@@ -48,7 +52,7 @@ pub struct HoldParams {
 impl HoldParams {
     pub fn validate(&self) -> Result<(), String> {
         let leaf = LEAF_BLOCKS as u64;
-        if self.mini_steps == 0 || self.macro_steps % self.mini_steps != 0 {
+        if self.mini_steps == 0 || self.macro_steps < self.mini_steps || self.macro_steps % self.mini_steps != 0 {
             return Err("macro steps must be a positive multiple of mini steps".to_string());
         }
         if self.macro_steps as u64 % leaf != 0 || self.block_count % leaf != 0 {
@@ -57,10 +61,31 @@ impl HoldParams {
         if 2 * self.macro_steps as u64 > self.block_count {
             return Err("two consecutive macro windows must not overlap".to_string());
         }
+        if self.block_count % self.macro_steps as u64 != 0 {
+            return Err("block count must be a multiple of macro steps".to_string());
+        }
+        if self.minis_per_macro() > crate::wire::MAX_WINDOW_HASHES as u64 {
+            return Err(format!("at most {} mini-rounds per macro-round fit in a message", crate::wire::MAX_WINDOW_HASHES));
+        }
+        let leaves = self.mini_steps as u64 / leaf;
+        if self.mini_steps as u64 % leaf != 0 || !leaves.is_power_of_two() || self.block_count % self.mini_steps as u64 != 0 {
+            return Err("mini-round must write a whole subtree: 4 x 2^k steps dividing the block count".to_string());
+        }
         if self.reads == 0 || self.reads > crate::MAX_SESSION_READS {
             return Err(format!("session reads must be between 1 and {}", crate::MAX_SESSION_READS));
         }
         Ok(())
+    }
+
+    /// Depth of the subtree written by one mini-round.
+    pub fn mini_depth(&self) -> usize {
+        (self.mini_steps as u64 / LEAF_BLOCKS as u64).trailing_zeros() as usize
+    }
+
+    /// Index (at `mini_depth`) of the subtree written by mini-round `position` of macro-round `index`.
+    pub fn mini_node(&self, index: u64, position: u64) -> u64 {
+        let first = (self.macro_plan(index).kind.window_start() + position * self.mini_steps as u64) % self.block_count;
+        first / self.mini_steps as u64
     }
 
     pub fn minis_per_macro(&self) -> u64 {
@@ -83,8 +108,10 @@ struct MacroWork {
     plan: RoundPlan,
     first_mini: u64,
     start_state: State,
+    start_root: Hash,
     challenges: Vec<Seed>,
     keys: Vec<u64>,
+    mini_roots: Vec<Hash>,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
     feed: Option<crate::feed::HashFeed>,
@@ -96,6 +123,7 @@ pub struct HoldClient {
     arena: Arena,
     tree: HashTree,
     state: State,
+    last_root: Hash,
     next_mini: u64,
     current: Option<MacroWork>,
     committed: Option<MacroWork>,
@@ -113,6 +141,7 @@ impl HoldClient {
         Ok(HoldClient {
             params,
             tag_key: tag_key(seed),
+            last_root: tree.root(),
             arena,
             tree,
             state,
@@ -180,8 +209,10 @@ impl HoldClient {
                 plan: params.macro_plan(index),
                 first_mini: mini,
                 start_state: self.state,
+                start_root: self.last_root,
                 challenges: Vec::with_capacity(per as usize),
                 keys: Vec::with_capacity(per as usize),
+                mini_roots: Vec::with_capacity(per as usize),
                 old_blocks: Vec::with_capacity(params.macro_steps as usize),
                 overlay: None,
                 feed: self
@@ -190,10 +221,10 @@ impl HoldClient {
             });
         }
         let work = self.current.as_mut().ok_or("no macro-round in progress")?;
-        let key = mini_key(challenge, mini);
+        let key = mini_key(challenge, mini, &self.last_root);
         work.challenges.push(*challenge);
         work.keys.push(key);
-        let mut state = mini_absorb(&self.state, challenge, mini);
+        let mut state = mini_absorb(&self.state, challenge, mini, &self.last_root);
         let block_count = params.block_count;
         let first = position as u32 * params.mini_steps;
         for j in first..first + params.mini_steps {
@@ -222,8 +253,11 @@ impl HoldClient {
         if let Some(feed) = work.feed.as_mut() {
             feed.pump(work.old_blocks.len() as u64, self.arena.as_bytes());
         }
-        let last = work.plan.kind.write_position(first + params.mini_steps - 1, block_count);
-        let tag = tag_of(&self.tag_key, mini, self.arena.block(last));
+        let node = params.mini_node(work.index, position);
+        let root = crate::merkle::subtree_root(self.tree.leaf_count(), params.mini_depth(), node, &ArenaLeaves(&self.arena));
+        work.mini_roots.push(root);
+        self.last_root = root;
+        let tag = tag_of_root(&self.tag_key, mini, &root);
         self.next_mini += 1;
         Ok((mini, tag))
     }
@@ -308,7 +342,8 @@ impl HoldClient {
                 Some(p) => state_after_write(after(p)),
             };
             if j % mini_steps == 0 {
-                state = mini_absorb(&state, &committed.challenges[position], mini);
+                let prev_root = if position == 0 { &committed.start_root } else { &committed.mini_roots[position - 1] };
+                state = mini_absorb(&state, &committed.challenges[position], mini, prev_root);
             }
             let mut addrs = Vec::with_capacity(committed.plan.kind.reads_at(j) as usize);
             plan_step_core(
@@ -346,7 +381,8 @@ impl HoldClient {
             old_arena: collect_multiproof(leaves, &claims.old_arena.keys().copied().collect::<BTreeSet<u64>>(), old_node),
             new_arena: collect_multiproof(leaves, &claims.new_arena.keys().copied().collect::<BTreeSet<u64>>(), new_node),
         };
-        let window = collect_window_proof(&write_window(&committed.plan, block_count), old_node, new_node, before_leaf, after_leaf);
+        let mut window = collect_window_proof(&write_window(&committed.plan, block_count), old_node, new_node, before_leaf, after_leaf);
+        window.minis = committed.mini_roots.clone();
         let answer = Answer {
             steps: proofs,
             window,

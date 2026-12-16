@@ -68,7 +68,7 @@ impl Arena {
 
 pub fn absorb_challenge(state: &State, challenge: &Seed) -> State {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"new-pow absorb v2");
+    hasher.update(b"pomt absorb");
     hasher.update(state);
     let mut out = [0u8; STATE_BYTES];
     hasher.finalize_xof().fill(&mut out);
@@ -204,8 +204,7 @@ fn mix_light(state: &mut State, block: &Block) {
 }
 
 pub fn round_key(challenge: &Seed) -> u64 {
-    let hash = blake3::keyed_hash(challenge, b"new-pow round key v1");
-    read_word(hash.as_bytes(), 0)
+    read_word(challenge, 0)
 }
 
 #[inline(always)]

@@ -10,7 +10,7 @@ use proto::protocol::{
     initial_state, write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
-use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key};
+use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_node};
 use proto::protocol::lines_to_node;
 
 const BLOCKS: u64 = 3000;
@@ -56,6 +56,14 @@ fn count_accepted_rounds(rounds: u32, mut play: impl FnMut(u32) -> Result<(), St
     accepted
 }
 
+#[derive(Clone, Copy)]
+struct Chain {
+    cut: u32,
+    end: u32,
+    start: State,
+    key: u64,
+}
+
 struct Attacker {
     arena: Arena,
     honest_reads: bool,
@@ -64,6 +72,7 @@ struct Attacker {
     garbage_window: bool,
     substitute_reads: bool,
     forge_line: Option<(u32, usize)>,
+    chain: Option<Chain>,
     end_arena: Option<Arena>,
     final_state: State,
     start_state: State,
@@ -82,6 +91,7 @@ impl Attacker {
             garbage_window: false,
             substitute_reads: false,
             forge_line: None,
+            chain: None,
             end_arena: None,
             final_state: initial_state(seed),
             start_state: initial_state(seed),
@@ -135,12 +145,16 @@ impl Attacker {
         let mut state = self.start_state;
         for j in 0..plan.steps {
             let source = if self.honest_reads { &working } else { &self.arena };
+            if let Some(chain) = self.chain.filter(|c| c.cut == j) {
+                state = chain.start;
+            }
+            let key = self.chain.filter(|c| (c.cut..=c.end).contains(&j)).map_or(self.key, |c| c.key);
             let written = plan_step_core(
                 &plan.kind,
                 j,
                 &mut state,
                 BLOCKS,
-                self.key,
+                key,
                 |a, len| {
                     let read_source = if self.written_now(a, j) { &working } else { &self.arena };
                     let a = self.read_addr(a) as usize;
@@ -327,7 +341,7 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
         transcript.update(&commitment.final_state);
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "74b5610fd8b9b2653ed717ca112bf1e4cee4fabe7606dc50fe5bdfb5ad129eaf");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "6ae5d433b5daef0f74857cd59127b15adb4fb4a6ff4c2408537c74f3506d0cd1");
 }
 
 #[test]
@@ -434,6 +448,25 @@ fn commitment_with_wrong_final_state_is_rejected() -> () {
     commitment.final_state[0] ^= 1;
     let checks = server.accept_commitment(commitment, 16);
     assert_eq!(server.verify(&client.answer(&checks)), Err("last step does not match final state".to_string()));
+}
+
+#[test]
+fn fill_answer_carrying_a_mini_round_root_is_rejected() -> () {
+    let honest = |client: &mut Client, server: &mut ServerSession| {
+        let challenge = challenge_for(0);
+        let plan = server.begin_round(&challenge).unwrap();
+        client.run_round(&plan, &challenge);
+        let checks = server.accept_commitment(client.commit(), 16);
+        client.answer(&checks)
+    };
+    let (mut client, mut server) = start_session();
+    let answer = honest(&mut client, &mut server);
+    assert!(answer.window.minis.is_empty());
+    assert_eq!(server.verify(&answer), Ok(()));
+    let (mut client, mut server) = start_session();
+    let mut answer = honest(&mut client, &mut server);
+    answer.window.minis.push([7; 32]);
+    assert_eq!(server.verify(&answer), Err("fill answer must not carry mini-round roots".to_string()));
 }
 
 #[test]
@@ -940,4 +973,134 @@ fn previous_node_with_a_partial_or_foreign_opening_is_rejected() -> () {
     let step = answer.steps.iter_mut().find(|p| foreign(p)).unwrap();
     step.before = Some(LeafOpening { side: TreeSide::New, ..reads0 });
     assert!(verify_without_panic(&mut server, &answer).is_err());
+}
+
+fn reprove(attacker: &Attacker, mut answer: Answer) -> Answer {
+    let claims = collect_claims(&answer.steps).unwrap();
+    let keys = |m: &BTreeMap<u64, [u8; 32]>| -> BTreeSet<u64> { m.keys().copied().collect() };
+    let old_tree = build_arena_tree(&attacker.arena);
+    let new_tree = build_arena_tree(attacker.published());
+    let leaf_count = BLOCKS / LEAF_BLOCKS as u64;
+    answer.proofs = TreeProofs {
+        old_arena: collect_multiproof(leaf_count, &keys(&claims.old_arena), |d, i| old_tree.node(d, i)),
+        new_arena: collect_multiproof(leaf_count, &keys(&claims.new_arena), |d, i| new_tree.node(d, i)),
+    };
+    answer
+}
+
+fn tweaked_honest_round(commit_unchanged: bool, tweak: impl Fn(&Attacker, &mut Answer, &Checks)) -> Result<(), String> {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..FILL_ROUNDS {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
+    }
+    let challenge = challenge_for(FILL_ROUNDS);
+    let plan = server.begin_round(&challenge)?;
+    let mut commitment = attacker.compute_round(&plan, &challenge);
+    let unchanged = build_arena_tree(&attacker.arena);
+    if commit_unchanged {
+        commitment.arena_root = unchanged.root();
+    }
+    let checks = server.accept_commitment(commitment, 16);
+    let mut answer = attacker.answer(&checks);
+    if commit_unchanged {
+        let a = &attacker.arena;
+        answer.window = collect_window_proof(
+            &write_window(&attacker.plan, BLOCKS),
+            |d, i| unchanged.node(d, i),
+            |d, i| unchanged.node(d, i),
+            |l| leaf_blocks(a, l).to_vec(),
+            |l| leaf_blocks(a, l).to_vec(),
+        );
+    } else {
+        tweak(&attacker, &mut answer, &checks);
+        answer = reprove(&attacker, answer);
+    }
+    server.verify(&answer)
+}
+
+#[test]
+fn fill_writes_opened_but_not_committed_are_rejected() -> () {
+    let r = tweaked_honest_round(true, |_, _, _| {});
+    assert_eq!(r, Err("new openings not in new arena root".to_string()));
+}
+
+#[test]
+fn fill_previous_block_opened_on_the_old_side_is_rejected() -> () {
+    let r = tweaked_honest_round(false, |attacker, answer, checks| {
+        let k = checks.steps.iter().position(|&j| j > 0).unwrap();
+        let leaf = answer.steps[k].before.as_ref().unwrap().leaf;
+        answer.steps[k].before = Some(attacker.opening(TreeSide::Old, leaf));
+    });
+    assert!(r.as_ref().is_err_and(|e| e.contains("bad previous block")), "{r:?}");
+}
+
+#[test]
+fn fill_old_value_opened_on_the_new_side_is_rejected() -> () {
+    let r = tweaked_honest_round(false, |_, answer, checks| {
+        let k = checks.steps.iter().position(|&j| j > 0).unwrap();
+        answer.steps[k].old = answer.steps[k].after.clone();
+    });
+    assert!(r.as_ref().is_err_and(|e| e.contains("bad read or old value")), "{r:?}");
+}
+
+const SHORT_SWEEP: SweepPlan = SweepPlan {
+    chunk_steps: 16,
+    first_refs: 8,
+    second_refs: 4,
+};
+const SHORT_LAST: u32 = SHORT_SWEEP.chunk_steps - 1;
+
+fn chain_from_invented_node(cut: u32, end: u32, key: u64) -> Chain {
+    Chain {
+        cut,
+        end,
+        start: state_after_node(&[[0x33; 64]; 4]),
+        key,
+    }
+}
+
+fn first_short_round_checked_at(steps: [u32; 3], chain: Option<Chain>) -> Result<(), String> {
+    let wanted: BTreeSet<u32> = steps.into_iter().collect();
+    for _ in 0..10_000 {
+        let mut server = ServerSession::new(BLOCKS, READS, STEPS, SHORT_SWEEP).unwrap();
+        let mut attacker = honest_attacker(&server.seed());
+        attacker.chain = chain;
+        let challenge = challenge_for(0);
+        let plan = server.begin_round(&challenge)?;
+        let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 1);
+        if checks.steps.iter().copied().collect::<BTreeSet<u32>>() == wanted {
+            return server.verify(&attacker.answer(&checks));
+        }
+    }
+    panic!("server never drew checks {steps:?}");
+}
+
+#[test]
+fn honest_fill_round_is_accepted_with_exact_checks() -> () {
+    for step in [1, 2, SHORT_LAST / 2, SHORT_LAST - 1] {
+        assert_eq!(first_short_round_checked_at([0, step, SHORT_LAST], None), Ok(()), "step {step}");
+    }
+}
+
+#[test]
+fn fill_chain_prepared_with_another_round_number_is_rejected_at_every_checked_step() -> () {
+    let other_key = round_key(&challenge_for(1));
+    let cases = [
+        (1, SHORT_LAST - 1, 2, [0, 2, SHORT_LAST]),
+        (1, SHORT_LAST - 1, SHORT_LAST / 2, [0, SHORT_LAST / 2, SHORT_LAST]),
+        (1, SHORT_LAST - 1, SHORT_LAST - 1, [0, SHORT_LAST - 1, SHORT_LAST]),
+        (2, SHORT_LAST, SHORT_LAST, [0, 1, SHORT_LAST]),
+    ];
+    for (cut, end, step, checks) in cases {
+        let verdict = first_short_round_checked_at(checks, Some(chain_from_invented_node(cut, end, other_key)));
+        assert_eq!(verdict, Err(format!("step {step}: written block not in new arena root")), "step {step}");
+    }
+}
+
+#[test]
+fn fill_chain_with_the_right_round_number_from_an_invented_node_is_rejected_at_the_cut() -> () {
+    let key = round_key(&challenge_for(0));
+    let verdict = first_short_round_checked_at([0, 1, SHORT_LAST], Some(chain_from_invented_node(1, SHORT_LAST - 1, key)));
+    assert_eq!(verdict, Err("step 1: written block not in new arena root".to_string()));
 }

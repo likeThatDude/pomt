@@ -9,7 +9,7 @@ use proto::pipeline::{ClientOverrides, NextRound, PipelineConfig, PipelineServer
 use proto::protocol::{Checks, Client, SweepPlan};
 use proto::wire::{ClientMessage, HoldStatus, PROTOCOL_VERSION, ServerMessage, decode_client, decode_server, encode_client, encode_server};
 
-const BLOCKS: u64 = 3000;
+const BLOCKS: u64 = 3072;
 const FILL_ROUNDS: u32 = 6;
 const SLACK_MS: f64 = 300.0;
 const ANSWER_MS: f64 = 2000.0;
@@ -21,10 +21,9 @@ const WARMUP_TAGS: u64 = 16;
 fn hold_config(hold_ms: f64) -> HoldConfig {
     HoldConfig {
         reads: 8,
-        macro_steps: 500,
-        mini_steps: 125,
+        macro_steps: 512,
+        mini_steps: 128,
         random_checks: 3,
-        boundary_checks: 2,
         period_ms: PERIOD_MS,
         max_in_flight: 64,
         max_unverified_macros: 3,

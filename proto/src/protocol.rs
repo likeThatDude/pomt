@@ -695,6 +695,9 @@ impl ServerSession {
         if answer.steps.len() != checks.steps.len() {
             return Err("answer does not match checks".to_string());
         }
+        if !answer.window.minis.is_empty() {
+            return Err("fill answer must not carry mini-round roots".to_string());
+        }
         self.verify_window(&plan, answer, &commitment)?;
         self.verify_memberships(answer, &commitment)?;
         for (proof, &j) in answer.steps.iter().zip(&checks.steps) {

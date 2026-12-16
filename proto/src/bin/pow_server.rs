@@ -59,8 +59,8 @@ fn env_fraction(name: &str, default: f64) -> f64 {
 }
 
 fn hold_config() -> HoldConfig {
-    let mini_steps = env_number("MINI_STEPS", 5_000) as u32;
-    let macro_steps = env_number("MACRO_STEPS", 100_000) as u32;
+    let mini_steps = env_number("MINI_STEPS", 4_096) as u32;
+    let macro_steps = env_number("MACRO_STEPS", 131_072) as u32;
     let pace = env_number("HOLD_PACE_PERCENT", 260) as f64 / 100.0;
     let slowest_ns = env_number("SESSION_SLOWEST_NS", 2250) as f64;
     let overhead_ms = env_number("HOLD_OVERHEAD_MS", 80) as f64;
@@ -71,8 +71,7 @@ fn hold_config() -> HoldConfig {
         reads: 8,
         macro_steps,
         mini_steps,
-        random_checks: env_number("HOLD_RANDOM_CHECKS", 3) as usize,
-        boundary_checks: env_number("BOUNDARY_CHECKS", 4) as usize,
+        random_checks: env_number("HOLD_RANDOM_CHECKS", 7) as usize,
         period_ms,
         max_in_flight: env_number("MAX_IN_FLIGHT", 64),
         max_unverified_macros: 3,
@@ -89,6 +88,41 @@ fn hold_config() -> HoldConfig {
     }
 }
 
+/// Outside TEST_MODE the security parameters may not be weakened below the reviewed profile.
+fn check_production_floor(c: &Config) -> Result<(), String> {
+    let h = &c.hold;
+    h.validate(c.block_count)?;
+    let default_period_ms = 2.6 * 4096.0 * 2250e-6 + 80.0 / 32.0;
+    let weak = [
+        ("CHECKS", c.checks < 3 || c.checks > 16),
+        ("WINDOW_MIN_MS", h.window_min_ms > 100.0),
+        (
+            "PERIOD_MS, HOLD_PACE_PERCENT, SESSION_SLOWEST_NS or HOLD_OVERHEAD_MS",
+            h.period_ms / h.mini_steps as f64 > 2.0 * default_period_ms / 4096.0,
+        ),
+        ("MACRO_STEPS", h.macro_steps > 2 * 131_072),
+        ("WARMUP_TAGS", h.warmup_tags > 64),
+        ("ANSWER_MS", c.answer_ms > 2 * 2000 || h.answer_ms > 2.0 * 2000.0),
+        ("SLACK_MS", c.slack_ms > 2 * 300),
+        ("SWEEP_STEP_NS", c.sweep_step_ns > 2 * 8000),
+        ("SWEEP_SLOWEST_NS", c.sweep_slowest_ns > 2 * 4800),
+        ("PACE_PERCENT", c.pace_percent > 2 * 130),
+        ("PACE_ROUND_MS", c.pace_round_ms > 2 * 250),
+        ("PACE_BUDGET_MS", c.pace_budget_ms > 2 * 3000),
+        ("HOLD_RANDOM_CHECKS", h.random_checks < 7),
+        ("FEE", h.fee_per_s < 1.0),
+        ("WINDOW_MAX_MS", h.window_max_ms > 300.0),
+        ("STRETCH_MAX", h.stretch_max > 2.0),
+        ("TAG_HARD_MS", h.hard_ms > 3000.0),
+        ("SESSION_SECONDS", h.hold_ms < 20_000.0),
+        ("ARENA_MB", c.block_count < (256 << 20) / 64),
+    ];
+    match weak.iter().find(|(_, bad)| *bad) {
+        Some((name, _)) => Err(format!("{name} is weaker than the production floor")),
+        None => Ok(()),
+    }
+}
+
 fn load_config() -> Config {
     let test_mode = std::env::var("TEST_MODE").is_ok_and(|v| v == "1");
     if !test_mode {
@@ -102,6 +136,10 @@ fn load_config() -> Config {
     let megabytes = env_number("ARENA_MB", 256);
     let block_count = megabytes * 1024 * 1024 / 64;
     let chunks = env_number("FILL_CHUNKS", 16);
+    if megabytes == 0 || chunks == 0 || chunks > block_count / 4 {
+        eprintln!("ARENA_MB must be positive and FILL_CHUNKS between 1 and the number of nodes; refusing to start");
+        std::process::exit(2);
+    }
     let host = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
     Config {
         bind: format!("{}:{}", host, env_number("PORT", 8080)).parse().expect("bad BIND/PORT"),
@@ -412,6 +450,16 @@ async fn serve_tls(bind: SocketAddr, router: Router) {
 #[tokio::main]
 async fn main() {
     let config = load_config();
+    if let Err(e) = config.hold.validate(config.block_count) {
+        eprintln!("bad hold configuration: {e}; refusing to start");
+        std::process::exit(2);
+    }
+    if !config.test_mode {
+        if let Err(e) = check_production_floor(&config) {
+            eprintln!("{e}; refusing to start without TEST_MODE=1");
+            std::process::exit(2);
+        }
+    }
     if config.test_mode {
         println!("WARNING: TEST_MODE=1, test-only features are on; never run this way in production");
         println!("WARNING: client-chosen arena sizes (MB): {:?}", config.client_sizes_mb);
@@ -421,7 +469,7 @@ async fn main() {
     tokio::task::spawn_blocking(move || sizes.into_iter().for_each(|b| { zero_arena_root(b); })).await.unwrap();
     let hold = config.hold;
     println!(
-        "pow_server on http://{} | protocol {PROTOCOL_VERSION} | arena {} MB | hold {:.0} s | fill chunk {} steps, checks 2+{}, pace {}% of {} ns + {} ms, budget {} ms | mini-round {} steps every {:.2} ms, macro-round {} steps, checks 2+{} boundary+{} random | window {:.0}..{:.0} ms, fee {:.2}/s, stretch {:.2}x, tag limit {:.0} ms",
+        "pow_server on http://{} | protocol {PROTOCOL_VERSION} | arena {} MB | hold {:.0} s | fill chunk {} steps, checks 2+{}, pace {}% of {} ns + {} ms, budget {} ms | mini-round {} steps every {:.2} ms, macro-round {} steps, checks 2+{} random | window {:.0}..{:.0} ms, fee {:.2}/s, stretch {:.2}x, tag limit {:.0} ms",
         config.bind,
         config.block_count * 64 >> 20,
         hold.hold_ms / 1000.0,
@@ -434,7 +482,6 @@ async fn main() {
         hold.mini_steps,
         hold.period_ms,
         hold.macro_steps,
-        hold.boundary_checks,
         hold.random_checks,
         hold.window_min_ms,
         hold.window_max_ms,
