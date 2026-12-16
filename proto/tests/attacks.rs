@@ -10,7 +10,7 @@ use proto::protocol::{
     initial_state, write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
-use proto::{Arena, Block, Seed, State, StepKind, absorb_challenge, fill_arena, plan_step_core, round_key, state_after_node};
+use proto::{Arena, Block, Node, Seed, SessionLabels, State, StepKind, absorb_challenge, derive_session_labels, fill_arena, plan_step_core, round_key, state_after_node};
 use proto::protocol::lines_to_node;
 
 const BLOCKS: u64 = 3000;
@@ -60,7 +60,7 @@ fn count_accepted_rounds(rounds: u32, mut play: impl FnMut(u32) -> Result<(), St
 struct Chain {
     cut: u32,
     end: u32,
-    start: State,
+    invented: Node,
     key: u64,
 }
 
@@ -77,6 +77,7 @@ struct Attacker {
     final_state: State,
     start_state: State,
     key: u64,
+    labels: SessionLabels,
     plan: RoundPlan,
     records: Vec<Block>,
 }
@@ -96,6 +97,7 @@ impl Attacker {
             final_state: initial_state(seed),
             start_state: initial_state(seed),
             key: 0,
+            labels: derive_session_labels(seed),
             plan: RoundPlan {
                 kind: StepKind::Session { reads: READS, start: 0 },
                 steps: STEPS,
@@ -146,7 +148,7 @@ impl Attacker {
         for j in 0..plan.steps {
             let source = if self.honest_reads { &working } else { &self.arena };
             if let Some(chain) = self.chain.filter(|c| c.cut == j) {
-                state = chain.start;
+                state = state_after_node(&chain.invented, self.labels.node);
             }
             let key = self.chain.filter(|c| (c.cut..=c.end).contains(&j)).map_or(self.key, |c| c.key);
             let written = plan_step_core(
@@ -155,6 +157,7 @@ impl Attacker {
                 &mut state,
                 BLOCKS,
                 key,
+                &self.labels,
                 |a, len| {
                     let read_source = if self.written_now(a, j) { &working } else { &self.arena };
                     let a = self.read_addr(a) as usize;
@@ -166,7 +169,7 @@ impl Attacker {
             let mut new = written.new;
             if let Some((_, line)) = self.forge_line.filter(|f| f.0 == j && f.1 < written.len) {
                 new[line] = [0x5A; 64];
-                state = plan.kind.state_after(&new[..written.len]).unwrap();
+                state = plan.kind.state_after(&new[..written.len], &self.labels).unwrap();
             }
             for (k, line) in new[..written.len].iter().enumerate() {
                 working.set_block(written.addr + k as u64, *line);
@@ -200,13 +203,14 @@ impl Attacker {
                 self.records[j as usize * l + k] = garbage;
             }
         }
-        let mut state = self.plan.kind.state_after(self.record(last - 1)).unwrap();
+        let mut state = self.plan.kind.state_after(self.record(last - 1), &self.labels).unwrap();
         let written = plan_step_core(
             &self.plan.kind,
             last,
             &mut state,
             BLOCKS,
             self.key,
+            &self.labels,
             |a, len| Some(self.read_lines(a, len, last)),
             |w, len| Some(lines_to_node(self.value_lines(w, len, last))),
         )
@@ -242,7 +246,7 @@ impl Attacker {
             .iter()
             .map(|&j| {
                 let w = self.plan.kind.write_position(j, BLOCKS);
-                let mut state = if j == 0 { self.start_state } else { self.plan.kind.state_after(self.record(j - 1)).unwrap() };
+                let mut state = if j == 0 { self.start_state } else { self.plan.kind.state_after(self.record(j - 1), &self.labels).unwrap() };
                 let mut addrs = Vec::new();
                 plan_step_core(
                     &self.plan.kind,
@@ -250,6 +254,7 @@ impl Attacker {
                     &mut state,
                     BLOCKS,
                     self.key,
+                    &self.labels,
                     |a, len| {
                         addrs.push(a);
                         Some(self.read_lines(a, len, j))
@@ -319,7 +324,8 @@ fn honest_client_passes_fill_and_session_rounds() -> () {
 
 #[test]
 fn honest_rounds_produce_the_reference_states_and_roots() -> () {
-    let mut client = Client::new(&[7u8; 32], BLOCKS);
+    let seed: Seed = std::array::from_fn(|k| k as u8);
+    let mut client = Client::new(&seed, BLOCKS);
     let chunk = SWEEP.chunk_steps as u64;
     let sweep_round = |start: u64, refs: u32| RoundPlan {
         kind: StepKind::Sweep { refs, start },
@@ -341,7 +347,7 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
         transcript.update(&commitment.final_state);
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "6ae5d433b5daef0f74857cd59127b15adb4fb4a6ff4c2408537c74f3506d0cd1");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "ff2f2d2f058304484bf3f76d0ab2da1141852de0ccf0d8badbd0feabf0cd2787");
 }
 
 #[test]
@@ -888,6 +894,17 @@ fn forged_line_in_a_checked_fill_node_is_rejected_even_with_a_consistent_chain()
 }
 
 #[test]
+fn fill_nodes_computed_with_labels_of_another_session_are_rejected() -> () {
+    let other = derive_session_labels(&new_server().seed());
+    let last = SWEEP.chunk_steps - 1;
+    assert_eq!(first_fill_round_with(|a| a.labels = other), Err("step 0: written block not in new arena root".to_string()));
+    assert_eq!(
+        first_fill_round_with(|a| a.labels.node = other.node),
+        Err(format!("step {last}: bad read or old value"))
+    );
+}
+
+#[test]
 fn committed_last_line_differing_from_the_computed_node_is_rejected() -> () {
     let last_node = SWEEP.chunk_steps as u64 - 1;
     for line in 0..4 {
@@ -1055,7 +1072,7 @@ fn chain_from_invented_node(cut: u32, end: u32, key: u64) -> Chain {
     Chain {
         cut,
         end,
-        start: state_after_node(&[[0x33; 64]; 4]),
+        invented: [[0x33; 64]; 4],
         key,
     }
 }

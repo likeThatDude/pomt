@@ -9,7 +9,7 @@ use proto::protocol::{
     Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, lines_to_node,
     write_window, written_before,
 };
-use proto::{Block, Seed, State, fill_arena, plan_step_core, state_after_write};
+use proto::{Block, Seed, SessionLabels, State, derive_session_labels, fill_arena, plan_step_core, state_after_write};
 
 fn env(name: &str, default: f64) -> f64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -142,6 +142,7 @@ struct Lazy {
     p: HoldParams,
     bc: u64,
     tag_key: Seed,
+    labels: SessionLabels,
     arena: Vec<Block>,
     arena_tree: Option<HashTree>,
     state: State,
@@ -221,6 +222,7 @@ impl Lazy {
                 &mut probe,
                 self.bc,
                 key,
+                &self.labels,
                 |a, _| {
                     touched.set(touched.get() + 1);
                     match self.known(a, current, j, wp, &x) {
@@ -250,6 +252,7 @@ impl Lazy {
                 &mut state,
                 self.bc,
                 key,
+                &self.labels,
                 |_, _| it.next().map(std::slice::from_ref),
                 |wa, _| Some(lines_to_node(std::slice::from_ref(&self.arena[wa as usize]))),
             )
@@ -303,6 +306,7 @@ impl Lazy {
                     &mut state,
                     bc,
                     key,
+                    &self.labels,
                     |a, _| {
                         let side = if written_before(a, j, &pend.plan, bc) { TreeSide::New } else { TreeSide::Old };
                         specs.push((side, a));
@@ -403,6 +407,7 @@ fn session(log_blocks: u32, salt: u64, honest: bool, defer_ms: f64, latency_ms: 
             p,
             bc,
             tag_key: tag_key(&seed),
+            labels: derive_session_labels(&seed),
             arena: blocks,
             arena_tree: Some(t),
             state: initial_state(&seed),

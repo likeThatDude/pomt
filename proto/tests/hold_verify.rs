@@ -7,7 +7,7 @@ use proto::hold_server::{HoldConfig, HoldServer};
 use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, combine_level, hash_leaf};
 use proto::pipeline::ToClient;
 use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, write_window, written_before};
-use proto::{Block, Seed, State, fill_arena, plan_step_core, state_after_write};
+use proto::{Block, Seed, SessionLabels, State, derive_session_labels, fill_arena, plan_step_core, state_after_write};
 use proto::protocol::lines_to_node;
 use proto::wire::{ClientMessage, decode_client, encode_client};
 
@@ -60,6 +60,7 @@ struct Sim {
     prev_root_forge: Option<Box<dyn Fn(u64, Hash) -> Hash>>,
     params: HoldParams,
     tag_key: Seed,
+    labels: SessionLabels,
     mode: Reads,
     trace: Option<Trace>,
     tag_root: Option<Box<dyn Fn(u64, Hash) -> Hash>>,
@@ -99,6 +100,7 @@ impl Sim {
                 &mut state,
                 BC,
                 key,
+                &self.labels,
                 |a, _| {
                     let honest_side = if written_before(a, j, &plan, BC) { TreeSide::New } else { TreeSide::Old };
                     match mode {
@@ -247,6 +249,7 @@ fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
         prev_root_forge: None,
         params,
         tag_key: tag_key(&SEED),
+        labels: derive_session_labels(&SEED),
         mode,
         trace: None,
         tag_root: None,

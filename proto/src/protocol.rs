@@ -11,7 +11,7 @@ use crate::merkle::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
-use crate::{Arena, Block, NODE_LINES, Node, STATE_BYTES, Seed, State, StepKind, absorb_challenge, plan_step_core, round_key};
+use crate::{Arena, Block, NODE_LINES, Node, STATE_BYTES, Seed, State, StepKind, SessionLabels, absorb_challenge, derive_session_labels, plan_step_core, round_key};
 
 const ARENA_TREE_BASE: usize = 4;
 
@@ -201,6 +201,7 @@ pub struct Client {
     plan: RoundPlan,
     start_state: State,
     key: u64,
+    labels: SessionLabels,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
     sink: Option<crate::feed::HashSink>,
@@ -234,6 +235,7 @@ impl Client {
             },
             start_state: [0u8; STATE_BYTES],
             key: 0,
+            labels: derive_session_labels(seed),
             old_blocks: Vec::new(),
             overlay: None,
             sink: None,
@@ -304,6 +306,7 @@ impl Client {
                 &mut state,
                 block_count,
                 self.key,
+                &self.labels,
                 |a, len| Some(&arena.blocks()[a as usize..a as usize + len]),
                 |w, len| Some(lines_to_node(&arena.blocks()[w as usize..w as usize + len])),
             )
@@ -387,7 +390,7 @@ impl Client {
         let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, block_count)) };
         let mut state = match previous {
             None => self.start_state,
-            Some(p) => self.plan.kind.state_after(&self.arena.blocks()[p as usize..p as usize + lines]).unwrap(),
+            Some(p) => self.plan.kind.state_after(&self.arena.blocks()[p as usize..p as usize + lines], &self.labels).unwrap(),
         };
         let mut addrs = Vec::with_capacity(self.plan.kind.reads_at(j) as usize);
         plan_step_core(
@@ -396,6 +399,7 @@ impl Client {
             &mut state,
             block_count,
             self.key,
+            &self.labels,
             |a, len| {
                 addrs.push(a);
                 Some(self.lines_at(a, len, j))
@@ -448,6 +452,7 @@ pub struct ServerSession {
     final_state: State,
     start_state: State,
     key: u64,
+    labels: SessionLabels,
     pending: Option<Commitment>,
     round_checks: Option<Checks>,
     failed: bool,
@@ -513,6 +518,7 @@ impl ServerSession {
             final_state: initial_state(&seed),
             start_state: [0u8; STATE_BYTES],
             key: 0,
+            labels: derive_session_labels(&seed),
             pending: None,
             round_checks: None,
             failed: false,
@@ -620,7 +626,7 @@ impl ServerSession {
             (Some(before), j) if j > 0 => {
                 let previous = plan.kind.write_position(j - 1, n);
                 let written = Self::open_lines(before, TreeSide::New, previous, lines).ok_or(format!("step {j}: bad previous block"))?;
-                plan.kind.state_after(written).ok_or(format!("step {j}: bad previous block"))?
+                plan.kind.state_after(written, &self.labels).ok_or(format!("step {j}: bad previous block"))?
             }
             _ => return Err(format!("step {j}: bad previous state")),
         };
@@ -635,6 +641,7 @@ impl ServerSession {
             &mut state,
             n,
             self.key,
+            &self.labels,
             |a, len| reads.next().and_then(|o| Self::open_lines(o, side_for(a), a, len)),
             |addr, len| Self::open_lines(&proof.old, TreeSide::Old, addr, len).map(lines_to_node),
         );

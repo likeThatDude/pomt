@@ -5,7 +5,7 @@ use crate::merkle::{Hash, LEAF_BLOCKS, combine_level, multiproof_reaches_root, w
 use crate::pipeline::ToClient;
 use crate::protocol::{Answer, Commitment, LeafOpening, RoundPlan, StepProof, TreeSide, collect_claims, lines_to_node, write_window, written_before};
 use crate::wire::HoldStatus;
-use crate::{Block, Seed, State, Written, plan_step_core, state_after_write};
+use crate::{Block, Seed, SessionLabels, State, Written, derive_session_labels, plan_step_core, state_after_write};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoldConfig {
@@ -73,6 +73,7 @@ struct MacroRecord {
 struct HoldVerifier {
     params: HoldParams,
     tag_key: Seed,
+    labels: SessionLabels,
     arena_root: Hash,
     final_state: State,
     last_mini_root: Hash,
@@ -118,6 +119,7 @@ impl HoldVerifier {
             &mut state,
             block_count,
             mini_key(challenge, mini, prev_root),
+            &self.labels,
             |a, _| reads.next().and_then(|o| open_block(o, side_for(a), a)).map(std::slice::from_ref),
             |addr, _| open_block(&proof.old, TreeSide::Old, addr).map(|b| lines_to_node(std::slice::from_ref(b))),
         );
@@ -242,6 +244,7 @@ impl HoldServer {
             verifier: HoldVerifier {
                 params,
                 tag_key: tag_key(seed),
+                labels: derive_session_labels(seed),
                 arena_root,
                 final_state,
                 last_mini_root: arena_root,

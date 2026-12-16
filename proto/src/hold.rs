@@ -7,7 +7,7 @@ use crate::protocol::{
     Answer, Client, Commitment, LeafOpening, lines_to_node, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, window_offset,
     write_window, written_before, written_leaves,
 };
-use crate::{Arena, Block, STATE_BYTES, Seed, State, StepKind, plan_step_core, state_after_write};
+use crate::{Arena, Block, STATE_BYTES, Seed, SessionLabels, State, StepKind, derive_session_labels, plan_step_core, state_after_write};
 
 pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash) -> State {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
@@ -120,6 +120,7 @@ struct MacroWork {
 pub struct HoldClient {
     params: HoldParams,
     tag_key: Seed,
+    labels: SessionLabels,
     arena: Arena,
     tree: HashTree,
     state: State,
@@ -141,6 +142,7 @@ impl HoldClient {
         Ok(HoldClient {
             params,
             tag_key: tag_key(seed),
+            labels: derive_session_labels(seed),
             last_root: tree.root(),
             arena,
             tree,
@@ -235,6 +237,7 @@ impl HoldClient {
                 &mut state,
                 block_count,
                 key,
+                &self.labels,
                 |a, len| Some(&arena.blocks()[a as usize..a as usize + len]),
                 |w, len| Some(lines_to_node(&arena.blocks()[w as usize..w as usize + len])),
             )
@@ -352,6 +355,7 @@ impl HoldClient {
                 &mut state,
                 block_count,
                 committed.keys[position],
+                &self.labels,
                 |a, _| {
                     addrs.push(a);
                     Some(std::slice::from_ref(at(a, j)))
