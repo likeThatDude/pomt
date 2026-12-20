@@ -203,14 +203,28 @@ fn mix_light(state: &mut State, block: &Block) {
     store_state(state, &s);
 }
 
-pub fn round_key(challenge: &Seed) -> u64 {
-    read_word(challenge, 0)
+pub type SessionId = [u8; 64];
+pub type RoundNumber = [u8; 64];
+pub type RoundKeys = [u64; 2];
+
+pub fn round_keys(number: &RoundNumber) -> RoundKeys {
+    [read_word(number, 0), read_word(number, 1)]
+}
+
+pub fn round_start_state(previous: &State, number: &RoundNumber) -> State {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pomt round start");
+    hasher.update(previous);
+    hasher.update(number);
+    let mut out = [0u8; STATE_BYTES];
+    hasher.finalize_xof().fill(&mut out);
+    out
 }
 
 #[inline(always)]
-fn apply_round_key(state: &mut State, key: u64) {
-    let first = read_word(state, 0) ^ key;
-    let second = read_word(state, 1) ^ key.rotate_left(29);
+fn apply_round_keys(state: &mut State, keys: RoundKeys) {
+    let first = read_word(state, 0) ^ keys[0];
+    let second = read_word(state, 1) ^ keys[1];
     state[..8].copy_from_slice(&first.to_le_bytes());
     state[8..16].copy_from_slice(&second.to_le_bytes());
 }
@@ -313,12 +327,12 @@ pub fn step_core<'a>(
     state: &mut State,
     block_count: u64,
     reads: u32,
-    key: u64,
+    keys: RoundKeys,
     w: u64,
     mut read_value: impl FnMut(u64) -> Option<&'a Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
-    apply_round_key(state, key);
+    apply_round_keys(state, keys);
     let mut acc = load_state(state);
     for k in 0..reads {
         let block = read_value(next_read_address(&acc, block_count))?;
@@ -408,11 +422,11 @@ pub fn sweep_line_step_core<'a>(
     state: &mut State,
     index: u64,
     refs: u32,
-    key: u64,
+    keys: RoundKeys,
     mut read_value: impl FnMut(u64) -> Option<&'a Block>,
     mut old_value: impl FnMut(u64) -> Option<Block>,
 ) -> Option<(u64, Block, Block)> {
-    apply_round_key(state, key);
+    apply_round_keys(state, keys);
     if index > 0 && refs > 0 {
         let words = load_state(state);
         let count = sweep_read_count(refs) as usize;
@@ -450,11 +464,10 @@ pub struct SessionLabels {
     pub node: u64,
 }
 
-pub fn derive_session_labels(seed: &Seed) -> SessionLabels {
-    let hash = crate::protocol::initial_state(seed);
+pub fn read_session_labels(id: &SessionId) -> SessionLabels {
     SessionLabels {
-        lines: std::array::from_fn(|l| read_word(&hash, l)),
-        node: read_word(&hash, NODE_LINES),
+        lines: std::array::from_fn(|l| read_word(id, l)),
+        node: read_word(id, NODE_LINES),
     }
 }
 
@@ -462,7 +475,7 @@ pub fn state_after_node(node: &Node, label: u64) -> State {
     let mut s = [0u64; 8];
     for (k, line) in node.iter().enumerate() {
         for (w, word) in s.iter_mut().enumerate() {
-            *word = word.wrapping_add(read_word(line, w).rotate_left(16 * k as u32 + 3));
+            *word = word.wrapping_add(read_word(line, w).rotate_left(16 * k as u32 + 22));
         }
     }
     s[7] ^= label;
@@ -520,20 +533,21 @@ pub fn node_step_core<'a>(
     state: &mut State,
     index: u64,
     refs: u32,
-    key: u64,
+    keys: RoundKeys,
     labels: &SessionLabels,
     mut read_node: impl FnMut(u64) -> Option<&'a [Block]>,
     mut old_node: impl FnMut(u64) -> Option<Node>,
 ) -> Option<(u64, Node, Node)> {
-    apply_round_key(state, key);
-    let words = load_state(state);
+    apply_round_keys(state, keys);
+    let mut digest = load_state(state);
+    permute_state(&mut digest);
     let mut sums = [[0u64; 8]; NODE_LINES];
     if index > 0 && refs > 0 {
         let count = sweep_read_count(refs) as usize;
         let zero: &[Block] = &[[0u8; BLOCK_BYTES]; NODE_LINES];
         let mut nodes: [&[Block]; MAX_SWEEP_REFS as usize] = [zero; MAX_SWEEP_REFS as usize];
         for k in 0..count {
-            let node = read_node(reduce_to_range(words[k], index))?;
+            let node = read_node(reduce_to_range(digest[k], index))?;
             if node.len() != NODE_LINES {
                 return None;
             }
@@ -554,14 +568,13 @@ pub fn node_step_core<'a>(
                 }
             }
         }
-    }
-    let mut digest = words;
-    for (l, sum) in sums.iter().enumerate() {
-        for (w, word) in digest.iter_mut().enumerate() {
-            *word ^= sum[w].rotate_left(16 * l as u32);
+        for (l, sum) in sums.iter().enumerate() {
+            for (w, word) in digest.iter_mut().enumerate() {
+                *word ^= sum[w].rotate_left(16 * l as u32);
+            }
         }
+        permute_state(&mut digest);
     }
-    permute_state(&mut digest);
     let old = old_node(index)?;
     let mut new = [[0u8; BLOCK_BYTES]; NODE_LINES];
     let mut x = [[0u64; 8]; NODE_LINES];
@@ -594,7 +607,7 @@ pub fn plan_step_core<'a>(
     step: u32,
     state: &mut State,
     block_count: u64,
-    key: u64,
+    keys: RoundKeys,
     labels: &SessionLabels,
     mut read_value: impl FnMut(u64, usize) -> Option<&'a [Block]>,
     mut old_value: impl FnMut(u64, usize) -> Option<Node>,
@@ -606,7 +619,7 @@ pub fn plan_step_core<'a>(
                 state,
                 block_count,
                 reads,
-                key,
+                keys,
                 w,
                 |a| read_value(a, 1).and_then(|lines| lines.first()),
                 |a| old_value(a, 1).map(|lines| lines[0]),
@@ -622,7 +635,7 @@ pub fn plan_step_core<'a>(
                 state,
                 start + step as u64,
                 refs,
-                key,
+                keys,
                 labels,
                 |node| read_value(node * lines, NODE_LINES),
                 |node| old_value(node * lines, NODE_LINES),
@@ -753,7 +766,7 @@ mod tests {
             &mut state,
             arena.block_count(),
             8,
-            round_key(&[seed_byte; 32]),
+            round_keys(&[seed_byte; 64]),
             seed_byte as u64,
             |a| Some(&arena.blocks()[a as usize]),
             |w| Some(arena.blocks()[w as usize]),
@@ -819,7 +832,7 @@ mod tests {
             &mut s,
             index,
             refs.len() as u32,
-            0x1234,
+            [0x1234, 0x5678],
             labels,
             |_| {
                 next += 1;
@@ -838,44 +851,34 @@ mod tests {
         for index in [1u64, 2, 3, 1000, 1 << 20] {
             let mut s = random_state(&mut counter);
             let mut seen = Vec::new();
-            node_step_core(&mut s, index, 8, 9, &TEST_LABELS, |a| { seen.push(a); Some(&refs[seen.len() - 1][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
+            node_step_core(&mut s, index, 8, [9, 10], &TEST_LABELS, |a| { seen.push(a); Some(&refs[seen.len() - 1][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
             assert_eq!(seen.len(), 8);
             assert!(seen.iter().all(|&a| a < index), "index {index}: {seen:?}");
         }
         let mut s = random_state(&mut counter);
-        assert!(node_step_core(&mut s, 5, 8, 9, &TEST_LABELS, |_| Some(&refs[0][..3]), |_| Some([[0u8; 64]; 4])).is_none());
+        assert!(node_step_core(&mut s, 5, 8, [9, 10], &TEST_LABELS, |_| Some(&refs[0][..3]), |_| Some([[0u8; 64]; 4])).is_none());
         let mut s = random_state(&mut counter);
         let mut reads = 0;
-        node_step_core(&mut s, 0, 8, 9, &TEST_LABELS, |_| { reads += 1; Some(&refs[0][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
+        node_step_core(&mut s, 0, 8, [9, 10], &TEST_LABELS, |_| { reads += 1; Some(&refs[0][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
         assert_eq!(reads, 0);
     }
 
-    fn random_seed(counter: &mut u64) -> Seed {
-        *random_state(counter).first_chunk().unwrap()
-    }
-
     #[test]
-    fn session_labels_are_the_first_five_little_endian_words_of_the_session_hash() -> () {
-        let mut seed = [0u8; 32];
-        for (k, byte) in seed.iter_mut().enumerate() {
-            *byte = k as u8;
-        }
-        let mut hash = [0u8; 64];
-        let mut hasher = blake3::Hasher::new_keyed(&seed);
-        hasher.update(b"pomt absorb");
-        hasher.update(&[0u8; 64]);
-        hasher.finalize_xof().fill(&mut hash);
-        let word = |k: usize| u64::from_le_bytes(hash[k * 8..k * 8 + 8].try_into().unwrap());
-        let labels = derive_session_labels(&seed);
-        assert_eq!(labels.lines, [word(0), word(1), word(2), word(3)]);
-        assert_eq!(labels.node, word(4));
+    fn session_labels_are_the_first_five_little_endian_words_of_the_session_id() -> () {
+        let id: SessionId = std::array::from_fn(|b| b as u8);
+        let labels = read_session_labels(&id);
+        assert_eq!(
+            labels.lines,
+            [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, 0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918]
+        );
+        assert_eq!(labels.node, 0x2726_2524_2322_2120);
     }
 
     #[test]
     fn five_session_labels_differ_for_random_seeds() -> () {
         let mut counter = 17u64;
         for _ in 0..1000 {
-            let labels = derive_session_labels(&random_seed(&mut counter));
+            let labels = read_session_labels(&random_state(&mut counter));
             let all = [labels.lines[0], labels.lines[1], labels.lines[2], labels.lines[3], labels.node];
             for a in 0..all.len() {
                 for b in a + 1..all.len() {
@@ -889,8 +892,8 @@ mod tests {
     fn node_label_of_the_session_enters_the_next_state() -> () {
         let mut counter = 29u64;
         for _ in 0..20 {
-            let labels = derive_session_labels(&random_seed(&mut counter));
-            let other = derive_session_labels(&random_seed(&mut counter));
+            let labels = read_session_labels(&random_state(&mut counter));
+            let other = read_session_labels(&random_state(&mut counter));
             let node = random_node(&mut counter);
             assert_ne!(state_after_node(&node, labels.node), state_after_node(&node, other.node));
             let only_node_differs = SessionLabels { lines: labels.lines, node: other.node };
@@ -908,7 +911,7 @@ mod tests {
     fn lines_of_a_node_differ_pairwise_for_any_inputs() -> () {
         let mut counter = 41u64;
         for _ in 0..50 {
-            let labels = derive_session_labels(&random_seed(&mut counter));
+            let labels = read_session_labels(&random_state(&mut counter));
             let state = random_state(&mut counter);
             let same = random_node(&mut counter)[0];
             let symmetric_refs: Vec<Node> = (0..8).map(|_| [random_node(&mut counter)[0]; NODE_LINES]).collect();
@@ -934,8 +937,8 @@ mod tests {
     fn nodes_differ_between_sessions_from_the_first_node() -> () {
         let mut counter = 63u64;
         for _ in 0..20 {
-            let labels = derive_session_labels(&random_seed(&mut counter));
-            let other = derive_session_labels(&random_seed(&mut counter));
+            let labels = read_session_labels(&random_state(&mut counter));
+            let other = read_session_labels(&random_state(&mut counter));
             let state = random_state(&mut counter);
             let refs: Vec<Node> = (0..8).map(|_| random_node(&mut counter)).collect();
             let old = random_node(&mut counter);
@@ -960,7 +963,7 @@ mod tests {
         let mut total = 0u64;
         for _ in 0..20_000 {
             let mut s = random_state(&mut counter);
-            node_step_core(&mut s, index, 8, 0, &TEST_LABELS, |a| {
+            node_step_core(&mut s, index, 8, [0, 0], &TEST_LABELS, |a| {
                 bins[(a * 64 / index) as usize] += 1;
                 near += (a + 4096 >= index) as u64;
                 total += 1;
@@ -1057,6 +1060,109 @@ mod tests {
                 assert_ne!(guess, old[l], "line {l}");
             }
         }
+    }
+
+    const VECTOR_KEYS: RoundKeys = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+
+    #[test]
+    fn round_keys_are_the_first_two_words_of_the_round_number() -> () {
+        let number: RoundNumber = std::array::from_fn(|b| b as u8);
+        assert_eq!(round_keys(&number), [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908]);
+    }
+
+    #[test]
+    fn round_start_state_depends_on_every_byte_of_the_previous_state_and_the_number() -> () {
+        let previous: State = std::array::from_fn(|b| b as u8);
+        let number: RoundNumber = std::array::from_fn(|b| b as u8 + 100);
+        let mut seen = std::collections::HashSet::from([round_start_state(&previous, &number)]);
+        for k in 0..64 {
+            let mut other = previous;
+            other[k] ^= 1;
+            assert!(seen.insert(round_start_state(&other, &number)), "previous state byte {k}");
+            let mut other = number;
+            other[k] ^= 1;
+            assert!(seen.insert(round_start_state(&previous, &other)), "round number byte {k}");
+        }
+        assert!(seen.insert(round_start_state(&number, &previous)), "swapped inputs");
+    }
+
+    #[test]
+    fn changing_one_key_bit_changes_every_read_address() -> () {
+        let node = [[0u8; BLOCK_BYTES]; NODE_LINES];
+        let read_addresses = |seed_byte: u8, keys: RoundKeys| {
+            let mut state = absorb_challenge(&[seed_byte; STATE_BYTES], &[6u8; 32]);
+            let mut addresses = Vec::new();
+            let read_node = |a| {
+                addresses.push(a);
+                Some(&node[..])
+            };
+            node_step_core(&mut state, 1 << 20, 8, keys, &TEST_LABELS, read_node, |_| Some(node)).unwrap();
+            addresses
+        };
+        for seed_byte in 1..9u8 {
+            let base = read_addresses(seed_byte, VECTOR_KEYS);
+            assert_eq!(base.len(), 8);
+            for (word, bit) in [(0, 0), (0, 17), (0, 63), (1, 0), (1, 17), (1, 63)] {
+                let mut keys = VECTOR_KEYS;
+                keys[word] ^= 1 << bit;
+                let changed = read_addresses(seed_byte, keys);
+                let unchanged = base.iter().zip(&changed).filter(|(a, b)| a == b).count();
+                assert_eq!(unchanged, 0, "seed {seed_byte} key {word} bit {bit}");
+            }
+        }
+    }
+
+    fn assert_step_vector(index: u64, addresses: &[u64], lines: [&str; NODE_LINES], next_state: &str) {
+        let labels = SessionLabels {
+            lines: [0x1111_1111_1111_1111, 0x2222_2222_2222_2222, 0x3333_3333_3333_3333, 0x4444_4444_4444_4444],
+            node: 0x5555_5555_5555_5555,
+        };
+        let read_nodes: Vec<Node> = addresses
+            .iter()
+            .map(|n| std::array::from_fn(|l| std::array::from_fn(|b| (n * 31 + l as u64 * 7 + b as u64 * 13 + 5) as u8)))
+            .collect();
+        let old: Node = std::array::from_fn(|l| std::array::from_fn(|b| (l * 11 + b * 3 + 1) as u8));
+        let mut state: State = std::array::from_fn(|b| b as u8);
+        let mut seen = Vec::new();
+        let read_node = |a| {
+            seen.push(a);
+            read_nodes.get(seen.len() - 1).map(|node| &node[..])
+        };
+        let (_, _, new) = node_step_core(&mut state, index, 8, VECTOR_KEYS, &labels, read_node, |_| Some(old)).unwrap();
+        assert_eq!(seen, addresses);
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(new.map(|line| hex(&line)), lines);
+        assert_eq!(hex(&state), next_state);
+    }
+
+    #[test]
+    fn step_with_reads_matches_the_independent_vector() -> () {
+        assert_step_vector(
+            1_000_003,
+            &[660763, 828298, 945582, 660832, 130966, 25299, 679529, 722206],
+            [
+                "9df8261cd3e252d03b01ed8a3f64ccd0e62e9db57146555112eada6437ad0813da55d564686366876e7fa531c818e5f63b14e11046f3bd8baec5353b66328acd",
+                "2ed545fee5101ef2623acd9b188c65b7629c5568038dd0281b3fc3f7144d979613f618b794a89d4a99dd7102e5d373d2d28cbd666fd1815b2871a9a38be6e176",
+                "33d48f0ab538635802132cfdfd4b97d9c82de92fbfeb11f6637eb9dca2f4d7bcd9e899ffdcd15e599ca621188d10f3e8b8debf8887abb4a57cfb93bbd211c6a8",
+                "7a420752d6bcfb1f3d893582d47e546a0d4281e984e6f1591aabd88eba255b7019d7f35f11e28eebcb62416d8088cd46975564bc5a12da3bb5a29a9a4599f811",
+            ],
+            "caa201ef1e66ae38d00074416746b38baf70b2c58fcc68cf542188838296b33029087a94b3e5e611c16e50c679031811c2a1152b17dc2af5dac03ab7a40cf00e",
+        );
+    }
+
+    #[test]
+    fn step_without_reads_matches_the_independent_vector() -> () {
+        assert_step_vector(
+            0,
+            &[],
+            [
+                "932d2e0a76fd47ec20cf3db84bbed49d3081dc14509c899a03521fff0b5a72263b72c5cb6b0b6cc28ddf7c11f88b7718a55766fcc72af81bc15e1bd1b25d3d28",
+                "71182c3279b2cf925fdd76f67261b92c5096e85a0c4c437eea60d19c42d76b69a14691c273e760db419d64b2a05d69edf9a08a75a15b230ced1fcfa8f563d5d7",
+                "424eacf224aa05fa0c6c0eb300750fd928a354d09adba20207a174fcf9db19bda87dd0e39a2397a6c3d7974b352399e3f386f0aec4b571a6cc8db7c871fcaa83",
+                "ec1881a6171c5b8ef10ed154d940e7830a2bf7314ae1246a92aea31d195892f4e3d7e7b34d168738eb891a63fbb18d7a788eb9d17570ea476489bc433f5cbd34",
+            ],
+            "ed36a4d59d44e4450bcaf16ff033381c1287cf9a67dd3af5161d4eef3d1a0333a0cba97c6afa6f46cd7a5630a232b69a5a1852cbc13725e4915525bcaa2bf013",
+        );
     }
 
     #[test]

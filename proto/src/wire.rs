@@ -1,8 +1,8 @@
 use crate::merkle::{Hash, WindowProof};
 use crate::protocol::{Answer, Checks, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide};
-use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, Seed, State, StepKind};
+use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, RoundNumber, Seed, SessionId, State, StepKind};
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const LEGACY_VERSION: u32 = 1;
 const MAX_CHECKS: usize = 256;
@@ -15,7 +15,7 @@ const MAX_TEXT: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoundChallenge {
     pub round: u32,
-    pub challenge: Seed,
+    pub challenge: RoundNumber,
     pub plan: RoundPlan,
     pub deadline_ms: u32,
 }
@@ -38,7 +38,7 @@ pub struct HoldStatus {
 }
 
 pub enum ServerMessage {
-    Hello { version: u32, seed: Seed, block_count: u64, hold: HoldShape },
+    Hello { version: u32, seed: SessionId, block_count: u64, hold: HoldShape },
     Challenge(RoundChallenge),
     ChecksAndNext { round: u32, checks: Checks, next: Option<RoundChallenge> },
     Mini { index: u64, challenge: Seed, status: HoldStatus },
@@ -167,7 +167,7 @@ fn write_challenge(w: &mut Writer, c: &RoundChallenge) {
 fn read_challenge(r: &mut Reader) -> WireResult<RoundChallenge> {
     Ok(RoundChallenge {
         round: r.u32()?,
-        challenge: r.array::<32>()?,
+        challenge: r.array::<64>()?,
         plan: read_plan(r)?,
         deadline_ms: r.u32()?,
     })
@@ -398,7 +398,7 @@ pub fn decode_server(data: &[u8]) -> WireResult<ServerMessage> {
     let mut r = Reader { data, pos: 0 };
     let message = match r.u8()? {
         1 => {
-            let seed = r.array::<32>()?;
+            let seed = r.array::<64>()?;
             let block_count = r.u64()?;
             let version = read_version(&mut r)?;
             if version != PROTOCOL_VERSION {

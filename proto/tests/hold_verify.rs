@@ -2,18 +2,26 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
+use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_keys, tag_key, tag_of_root};
 use proto::hold_server::{HoldConfig, HoldServer};
 use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, combine_level, hash_leaf};
 use proto::pipeline::ToClient;
-use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, write_window, written_before};
-use proto::{Block, Seed, SessionLabels, State, derive_session_labels, fill_arena, plan_step_core, state_after_write};
+use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, write_window, written_before};
+use proto::{Block, Seed, SessionId, SessionLabels, State, read_session_labels, fill_arena, plan_step_core, state_after_write};
 use proto::protocol::lines_to_node;
 use proto::wire::{ClientMessage, decode_client, encode_client};
 
 const LOG_BLOCKS: u32 = 13;
 const BC: u64 = 1 << LOG_BLOCKS;
-const SEED: Seed = [7u8; 32];
+const SEED: SessionId = {
+    let mut id = [0u8; 64];
+    let mut k = 0;
+    while k < id.len() {
+        id[k] = k as u8 * 3 + 7;
+        k += 1;
+    }
+    id
+};
 
 fn config() -> HoldConfig {
     HoldConfig {
@@ -85,7 +93,7 @@ impl Sim {
         let trace = self.trace.as_mut().unwrap();
         let plan = trace.plan;
         let prev_root = self.prev_root_forge.as_ref().map_or(self.prev_root, |forge| forge(mini, self.prev_root));
-        let key = mini_key(challenge, mini, &prev_root);
+        let key = mini_keys(challenge, mini, &prev_root);
         let mut state = mini_absorb(&self.state, challenge, mini, &prev_root);
         let first = position as u32 * p.mini_steps;
         let window = write_window(&plan, BC);
@@ -233,23 +241,23 @@ struct Run {
 }
 
 fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
-    let arena = fill_arena(&SEED, LOG_BLOCKS);
+    let arena = fill_arena(&[7u8; 32], LOG_BLOCKS);
     let blocks = arena.blocks().to_vec();
     let fill = Client::from_arena(arena, &SEED);
     let root = fill.arena_root();
     let params = cfg.params(BC);
     let real = HoldClient::from_fill(fill, &SEED, params).unwrap();
     let mut fresh: Box<dyn FnMut() -> Seed> = Box::new(fresh_source());
-    let mut server = HoldServer::new(cfg, BC, &SEED, root, initial_state(&SEED), 0.0);
+    let mut server = HoldServer::new(cfg, BC, &SEED, root, SEED, 0.0);
     let inbox = server.release_due(0.0, &mut *fresh);
     let sim = Sim {
         arena: blocks,
-        state: initial_state(&SEED),
+        state: SEED,
         prev_root: root,
         prev_root_forge: None,
         params,
         tag_key: tag_key(&SEED),
-        labels: derive_session_labels(&SEED),
+        labels: read_session_labels(&SEED),
         mode,
         trace: None,
         tag_root: None,
@@ -867,5 +875,15 @@ fn first_mini_round_of_a_macro_round_keyed_without_the_last_root_of_the_previous
     match r {
         Err(e) => assert!(e.starts_with("macro-round 1: step 0: "), "rejected for another reason: {e}"),
         Ok(()) => panic!("macro-round 1 keyed with the fill root accepted"),
+    }
+}
+
+#[test]
+fn both_keys_of_a_mini_round_differ_and_change_with_the_mini_round() -> () {
+    let mut seen = BTreeSet::new();
+    for mini in 0..16u64 {
+        for key in mini_keys(&[7u8; 32], mini, &[9u8; 32]) {
+            assert!(seen.insert(key), "mini-round {mini}: key repeats");
+        }
     }
 }

@@ -3,8 +3,10 @@ use std::time::Instant;
 use proto::StepKind;
 use proto::protocol::{Client, ServerSession, SweepPlan};
 
-fn challenge_for(round: u32) -> [u8; 32] {
-    *blake3::hash(&round.to_le_bytes()).as_bytes()
+fn challenge_for(round: u32) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    blake3::Hasher::new().update(&round.to_le_bytes()).finalize_xof().fill(&mut out);
+    out
 }
 
 fn main() {

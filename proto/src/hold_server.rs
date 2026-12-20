@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
-use crate::hold::{HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
+use crate::hold::{HoldParams, mini_absorb, mini_keys, tag_key, tag_of_root};
 use crate::merkle::{Hash, LEAF_BLOCKS, combine_level, multiproof_reaches_root, window_rewritten_nodes, window_roots};
 use crate::pipeline::ToClient;
 use crate::protocol::{Answer, Commitment, LeafOpening, RoundPlan, StepProof, TreeSide, collect_claims, lines_to_node, write_window, written_before};
 use crate::wire::HoldStatus;
-use crate::{Block, Seed, SessionLabels, State, Written, derive_session_labels, plan_step_core, state_after_write};
+use crate::{Block, Seed, SessionId, SessionLabels, State, Written, read_session_labels, plan_step_core, state_after_write};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoldConfig {
@@ -118,7 +118,7 @@ impl HoldVerifier {
             j,
             &mut state,
             block_count,
-            mini_key(challenge, mini, prev_root),
+            mini_keys(challenge, mini, prev_root),
             &self.labels,
             |a, _| reads.next().and_then(|o| open_block(o, side_for(a), a)).map(std::slice::from_ref),
             |addr, _| open_block(&proof.old, TreeSide::Old, addr).map(|b| lines_to_node(std::slice::from_ref(b))),
@@ -236,7 +236,7 @@ pub struct HoldServer {
 const WAKE_EPSILON_MS: f64 = 1e-3;
 
 impl HoldServer {
-    pub fn new(config: HoldConfig, block_count: u64, seed: &Seed, arena_root: Hash, final_state: State, now: f64) -> HoldServer {
+    pub fn new(config: HoldConfig, block_count: u64, seed: &SessionId, arena_root: Hash, final_state: State, now: f64) -> HoldServer {
         let params = config.params(block_count);
         HoldServer {
             config,
@@ -244,7 +244,7 @@ impl HoldServer {
             verifier: HoldVerifier {
                 params,
                 tag_key: tag_key(seed),
-                labels: derive_session_labels(seed),
+                labels: read_session_labels(seed),
                 arena_root,
                 final_state,
                 last_mini_root: arena_root,

@@ -735,7 +735,7 @@ fn mini_status_fields_are_informational_and_change_nothing_the_client_sends() {
 fn late_tag_is_rejected_by_the_hold_server_itself_without_a_tick() {
     let settings = config();
     let mut fresh = challenge_source(19);
-    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 32], [2u8; 32], [3u8; 64], 0.0);
+    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 64], [2u8; 32], [3u8; 64], 0.0);
     let released = hold.release_due(0.0, &mut fresh);
     assert!(matches!(released.as_slice(), [ToClient::Mini { index: 0, .. }]));
     let reply = hold.on_tag(0, garbage(0), settings.hold.hard_ms + 1.0, &mut fresh);
@@ -884,7 +884,7 @@ fn late_macro_commitment_is_rejected_by_the_hold_server_itself_without_a_tick() 
     let settings = config();
     let per = (settings.hold.macro_steps / settings.hold.mini_steps) as u64;
     let mut fresh = challenge_source(25);
-    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 32], [2u8; 32], [3u8; 64], 0.0);
+    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 64], [2u8; 32], [3u8; 64], 0.0);
     for index in 0..per {
         let now = index as f64 * settings.hold.period_ms;
         hold.release_due(now, &mut fresh);
@@ -951,7 +951,7 @@ fn tagged_server(macros: u64, seed: u64) -> (HoldServer, Box<dyn FnMut() -> Seed
     let settings = config();
     let per = (settings.hold.macro_steps / settings.hold.mini_steps) as u64;
     let mut fresh = challenge_source(seed);
-    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 32], [2u8; 32], [3u8; 64], 0.0);
+    let mut hold = HoldServer::new(settings.hold, settings.block_count, &[1u8; 64], [2u8; 32], [3u8; 64], 0.0);
     let mut now = 0.0;
     for index in 0..per * macros {
         now = index as f64 * settings.hold.period_ms;

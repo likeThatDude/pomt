@@ -1,15 +1,15 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
-use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_key, tag_key, tag_of_root};
+use proto::hold::{HoldClient, HoldParams, mini_absorb, mini_keys, tag_key, tag_of_root};
 use proto::hold_server::{HoldConfig, HoldServer};
 use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, combine_level, hash_leaf};
 use proto::pipeline::ToClient;
 use proto::protocol::{
-    Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, initial_state, lines_to_node,
+    Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, lines_to_node,
     write_window, written_before,
 };
-use proto::{Block, Seed, SessionLabels, State, derive_session_labels, fill_arena, plan_step_core, state_after_write};
+use proto::{Block, Seed, SessionLabels, State, read_session_labels, fill_arena, plan_step_core, state_after_write};
 
 fn env(name: &str, default: f64) -> f64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -195,7 +195,7 @@ impl Lazy {
         assert!(j % self.p.mini_steps != 0);
         let w = plan.kind.write_position(j, self.bc);
         let wp = plan.kind.write_position(j - 1, self.bc);
-        let key = mini_key(challenge, g, &self.last_root);
+        let key = mini_keys(challenge, g, &self.last_root);
         let mut attempt = 0u64;
         let (x, b) = loop {
             let x: Block = if attempt == 0 {
@@ -293,7 +293,7 @@ impl Lazy {
         for pos in 0..p.minis_per_macro() as usize {
             let g = pend.first_mini + pos as u64;
             let ch = pend.challenges[pos];
-            let key = mini_key(&ch, g, &pend.prev_roots[pos]);
+            let key = mini_keys(&ch, g, &pend.prev_roots[pos]);
             state = mini_absorb(&state, &ch, g, &pend.prev_roots[pos]);
             let first = pos as u32 * p.mini_steps;
             let jk = first + p.mini_steps - 1;
@@ -394,11 +394,12 @@ fn session(log_blocks: u32, salt: u64, honest: bool, defer_ms: f64, latency_ms: 
     cfg.validate(bc).unwrap();
     let p = cfg.params(bc);
     let arena = fill_arena(&seed, log_blocks);
+    let id: [u8; 64] = std::array::from_fn(|b| seed[b % 32] ^ b as u8);
     let blocks = arena.blocks().to_vec();
-    let fill = Client::from_arena(arena, &seed);
+    let fill = Client::from_arena(arena, &id);
     let root = fill.arena_root();
     let mut agent = if honest {
-        Agent::Honest(HoldClient::from_fill(fill, &seed, p).unwrap(), Vec::new())
+        Agent::Honest(HoldClient::from_fill(fill, &id, p).unwrap(), Vec::new())
     } else {
         drop(fill);
         let t = tree(&blocks);
@@ -406,11 +407,11 @@ fn session(log_blocks: u32, salt: u64, honest: bool, defer_ms: f64, latency_ms: 
         Agent::Lazy(Lazy {
             p,
             bc,
-            tag_key: tag_key(&seed),
-            labels: derive_session_labels(&seed),
+            tag_key: tag_key(&id),
+            labels: read_session_labels(&id),
             arena: blocks,
             arena_tree: Some(t),
-            state: initial_state(&seed),
+            state: id,
             last_root: root,
             pending: Vec::new(),
             forced: HashMap::new(),
@@ -419,7 +420,7 @@ fn session(log_blocks: u32, salt: u64, honest: bool, defer_ms: f64, latency_ms: 
         })
     };
     let mut fresh = fresh_source(salt);
-    let mut server = HoldServer::new(cfg, bc, &seed, root, initial_state(&seed), 0.0);
+    let mut server = HoldServer::new(cfg, bc, &id, root, id, 0.0);
     let mut inbox: Vec<ToClient> = server.release_due(0.0, &mut fresh);
     let mut tags: VecDeque<(f64, u64, Hash)> = VecDeque::new();
     let mut honest_commit: VecDeque<(f64, u64, Commitment)> = VecDeque::new();

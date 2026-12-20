@@ -7,7 +7,7 @@ use crate::protocol::{
     Answer, Client, Commitment, LeafOpening, lines_to_node, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, window_offset,
     write_window, written_before, written_leaves,
 };
-use crate::{Arena, Block, STATE_BYTES, Seed, SessionLabels, State, StepKind, derive_session_labels, plan_step_core, state_after_write};
+use crate::{Arena, Block, RoundKeys, STATE_BYTES, Seed, SessionId, SessionLabels, State, StepKind, read_session_labels, plan_step_core, state_after_write};
 
 pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash) -> State {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
@@ -20,15 +20,17 @@ pub fn mini_absorb(state: &State, challenge: &Seed, mini: u64, prev_root: &Hash)
     out
 }
 
-pub fn mini_key(challenge: &Seed, mini: u64, prev_root: &Hash) -> u64 {
+pub fn mini_keys(challenge: &Seed, mini: u64, prev_root: &Hash) -> RoundKeys {
     let mut hasher = blake3::Hasher::new_keyed(challenge);
     hasher.update(b"pomt mini key");
     hasher.update(&mini.to_le_bytes());
     hasher.update(prev_root);
-    u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
+    let hash = hasher.finalize();
+    let (words, _) = hash.as_bytes().as_chunks::<8>();
+    [u64::from_le_bytes(words[0]), u64::from_le_bytes(words[1])]
 }
 
-pub fn tag_key(seed: &Seed) -> Seed {
+pub fn tag_key(seed: &SessionId) -> Seed {
     blake3::derive_key("pomt tag key", seed)
 }
 
@@ -110,7 +112,7 @@ struct MacroWork {
     start_state: State,
     start_root: Hash,
     challenges: Vec<Seed>,
-    keys: Vec<u64>,
+    keys: Vec<RoundKeys>,
     mini_roots: Vec<Hash>,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
@@ -133,7 +135,7 @@ pub struct HoldClient {
 }
 
 impl HoldClient {
-    pub fn from_fill(client: Client, seed: &Seed, params: HoldParams) -> Result<HoldClient, String> {
+    pub fn from_fill(client: Client, seed: &SessionId, params: HoldParams) -> Result<HoldClient, String> {
         params.validate()?;
         let (arena, tree, state, sink) = client.into_parts_with_sink();
         if arena.block_count() != params.block_count {
@@ -142,7 +144,7 @@ impl HoldClient {
         Ok(HoldClient {
             params,
             tag_key: tag_key(seed),
-            labels: derive_session_labels(seed),
+            labels: read_session_labels(seed),
             last_root: tree.root(),
             arena,
             tree,
@@ -223,9 +225,9 @@ impl HoldClient {
             });
         }
         let work = self.current.as_mut().ok_or("no macro-round in progress")?;
-        let key = mini_key(challenge, mini, &self.last_root);
+        let keys = mini_keys(challenge, mini, &self.last_root);
         work.challenges.push(*challenge);
-        work.keys.push(key);
+        work.keys.push(keys);
         let mut state = mini_absorb(&self.state, challenge, mini, &self.last_root);
         let block_count = params.block_count;
         let first = position as u32 * params.mini_steps;
@@ -236,7 +238,7 @@ impl HoldClient {
                 j,
                 &mut state,
                 block_count,
-                key,
+                keys,
                 &self.labels,
                 |a, len| Some(&arena.blocks()[a as usize..a as usize + len]),
                 |w, len| Some(lines_to_node(&arena.blocks()[w as usize..w as usize + len])),

@@ -11,7 +11,7 @@ use crate::merkle::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
-use crate::{Arena, Block, NODE_LINES, Node, STATE_BYTES, Seed, State, StepKind, SessionLabels, absorb_challenge, derive_session_labels, plan_step_core, round_key};
+use crate::{Arena, Block, NODE_LINES, Node, STATE_BYTES, State, StepKind, RoundKeys, RoundNumber, SessionId, SessionLabels, read_session_labels, plan_step_core, round_keys, round_start_state};
 
 const ARENA_TREE_BASE: usize = 4;
 
@@ -75,10 +75,6 @@ pub struct SweepPlan {
 pub struct Claims {
     pub old_arena: BTreeMap<u64, Hash>,
     pub new_arena: BTreeMap<u64, Hash>,
-}
-
-pub fn initial_state(seed: &Seed) -> State {
-    absorb_challenge(&[0u8; STATE_BYTES], seed)
 }
 
 pub fn zero_arena_root(block_count: u64) -> Hash {
@@ -200,7 +196,7 @@ pub struct Client {
     state: State,
     plan: RoundPlan,
     start_state: State,
-    key: u64,
+    keys: RoundKeys,
     labels: SessionLabels,
     old_blocks: Vec<Block>,
     overlay: Option<Overlay>,
@@ -212,30 +208,30 @@ pub struct Client {
 pub const FEED_PUMP_STEPS: u32 = 256;
 
 impl Client {
-    pub fn new(seed: &Seed, block_count: u64) -> Client {
+    pub fn new(seed: &SessionId, block_count: u64) -> Client {
         let mut arena = Arena::zeroed(block_count);
         commit_memory_pages(arena.as_bytes_mut());
         let tree = build_empty_arena_tree(block_count / LEAF_BLOCKS as u64, ARENA_TREE_BASE);
         Client::with_tree(arena, tree, seed)
     }
 
-    pub fn from_arena(arena: Arena, seed: &Seed) -> Client {
+    pub fn from_arena(arena: Arena, seed: &SessionId) -> Client {
         let tree = build_arena_tree_pruned(&arena, ARENA_TREE_BASE);
         Client::with_tree(arena, tree, seed)
     }
 
-    fn with_tree(arena: Arena, tree: HashTree, seed: &Seed) -> Client {
+    fn with_tree(arena: Arena, tree: HashTree, seed: &SessionId) -> Client {
         Client {
             arena,
             tree,
-            state: initial_state(seed),
+            state: *seed,
             plan: RoundPlan {
                 kind: StepKind::Session { reads: 0, start: 0 },
                 steps: 0,
             },
             start_state: [0u8; STATE_BYTES],
-            key: 0,
-            labels: derive_session_labels(seed),
+            keys: [0, 0],
+            labels: read_session_labels(seed),
             old_blocks: Vec::new(),
             overlay: None,
             sink: None,
@@ -289,10 +285,10 @@ impl Client {
         self.arena.block_count()
     }
 
-    pub fn run_round(&mut self, plan: &RoundPlan, challenge: &Seed) {
+    pub fn run_round(&mut self, plan: &RoundPlan, number: &RoundNumber) {
         self.plan = *plan;
-        self.start_state = absorb_challenge(&self.state, challenge);
-        self.key = round_key(challenge);
+        self.start_state = round_start_state(&self.state, number);
+        self.keys = round_keys(number);
         self.old_blocks.clear();
         self.old_blocks.reserve(window_blocks(plan) as usize);
         let block_count = self.block_count();
@@ -305,7 +301,7 @@ impl Client {
                 j,
                 &mut state,
                 block_count,
-                self.key,
+                self.keys,
                 &self.labels,
                 |a, len| Some(&arena.blocks()[a as usize..a as usize + len]),
                 |w, len| Some(lines_to_node(&arena.blocks()[w as usize..w as usize + len])),
@@ -398,7 +394,7 @@ impl Client {
             j,
             &mut state,
             block_count,
-            self.key,
+            self.keys,
             &self.labels,
             |a, len| {
                 addrs.push(a);
@@ -441,7 +437,7 @@ impl Client {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ServerSession {
-    seed: Seed,
+    seed: SessionId,
     block_count: u64,
     session_reads: u32,
     session_steps: u32,
@@ -451,7 +447,7 @@ pub struct ServerSession {
     arena_root: Option<Hash>,
     final_state: State,
     start_state: State,
-    key: u64,
+    keys: RoundKeys,
     labels: SessionLabels,
     pending: Option<Commitment>,
     round_checks: Option<Checks>,
@@ -459,8 +455,8 @@ pub struct ServerSession {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn random_seed() -> Seed {
-    let mut out = [0u8; 32];
+fn random_session_id() -> SessionId {
+    let mut out = [0u8; 64];
     getrandom::fill(&mut out).expect("OS randomness unavailable");
     out
 }
@@ -505,7 +501,7 @@ impl ServerSession {
         if sweep.first_refs == 0 || sweep.first_refs > MAX_SWEEP_REFS || sweep.second_refs == 0 || sweep.second_refs > MAX_SWEEP_REFS {
             return Err(format!("sweep refs must be between 1 and {MAX_SWEEP_REFS}"));
         }
-        let seed = random_seed();
+        let seed = random_session_id();
         Ok(ServerSession {
             seed,
             block_count,
@@ -515,17 +511,17 @@ impl ServerSession {
             rounds_started: 0,
             plan: None,
             arena_root: Some(zero_arena_root(block_count)),
-            final_state: initial_state(&seed),
+            final_state: seed,
             start_state: [0u8; STATE_BYTES],
-            key: 0,
-            labels: derive_session_labels(&seed),
+            keys: [0, 0],
+            labels: read_session_labels(&seed),
             pending: None,
             round_checks: None,
             failed: false,
         })
     }
 
-    pub fn seed(&self) -> Seed {
+    pub fn seed(&self) -> SessionId {
         self.seed
     }
 
@@ -568,7 +564,7 @@ impl ServerSession {
         self.plan_for_round(self.rounds_started)
     }
 
-    pub fn begin_round(&mut self, challenge: &Seed) -> Result<RoundPlan, String> {
+    pub fn begin_round(&mut self, number: &RoundNumber) -> Result<RoundPlan, String> {
         if self.failed {
             return Err("session failed".to_string());
         }
@@ -578,8 +574,8 @@ impl ServerSession {
         let plan = self.plan_for_round(self.rounds_started);
         self.rounds_started += 1;
         self.plan = Some(plan);
-        self.start_state = absorb_challenge(&self.final_state, challenge);
-        self.key = round_key(challenge);
+        self.start_state = round_start_state(&self.final_state, number);
+        self.keys = round_keys(number);
         Ok(plan)
     }
 
@@ -640,7 +636,7 @@ impl ServerSession {
             j,
             &mut state,
             n,
-            self.key,
+            self.keys,
             &self.labels,
             |a, len| reads.next().and_then(|o| Self::open_lines(o, side_for(a), a, len)),
             |addr, len| Self::open_lines(&proof.old, TreeSide::Old, addr, len).map(lines_to_node),

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::Seed;
+use crate::{Seed, SessionId};
 use crate::hold::{HoldClient, HoldParams};
 use crate::protocol::Client;
 use crate::wire::{ClientMessage, PROTOCOL_VERSION, RoundChallenge, ServerMessage, decode_server, encode_client};
@@ -15,7 +15,7 @@ pub enum DriverOutcome {
 #[derive(Default)]
 pub struct ClientDriver {
     clock: Option<fn() -> f64>,
-    seed: Seed,
+    seed: Option<SessionId>,
     params: Option<HoldParams>,
     fill: Option<Client>,
     hold: Option<HoldClient>,
@@ -153,7 +153,8 @@ impl ClientDriver {
         if self.hold.is_none() {
             let fill = self.fill.take().ok_or("mini-round before hello")?;
             let params = self.params.ok_or("mini-round before hello")?;
-            self.hold = Some(HoldClient::from_fill(fill, &self.seed, params)?);
+            let seed = self.seed.ok_or("mini-round before hello")?;
+            self.hold = Some(HoldClient::from_fill(fill, &seed, params)?);
         }
         Ok(self.hold.as_mut().unwrap())
     }
@@ -261,7 +262,7 @@ impl ClientDriver {
                     mini_steps: hold.mini_steps,
                 };
                 params.validate()?;
-                self.seed = seed;
+                self.seed = Some(seed);
                 self.params = Some(params);
                 let mut fill = Client::new(&seed, block_count);
                 fill.set_sink(self.sink);

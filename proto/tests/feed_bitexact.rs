@@ -76,7 +76,7 @@ fn deliver(policy: Policy, leaf_count: u64, mut put: impl FnMut(u32, u64, &[Hash
 fn transcript(block_count: u64, plans: &[RoundPlan], policy: Policy) -> (Vec<Vec<u8>>, usize) {
     QUEUE.with(|q| q.borrow_mut().clear());
     let leaf_count = block_count / LEAF_BLOCKS as u64;
-    let seed = [7u8; 32];
+    let seed: [u8; 64] = std::array::from_fn(|b| b as u8 * 3 + 7);
     let mut client = Client::new(&seed, block_count);
     if !matches!(policy, Policy::Sync) {
         client.set_sink(Some(sink));
@@ -84,7 +84,7 @@ fn transcript(block_count: u64, plans: &[RoundPlan], policy: Policy) -> (Vec<Vec
     let mut out = Vec::new();
     let mut delivered = 0;
     for (r, plan) in plans.iter().enumerate() {
-        let challenge = [r as u8 + 1; 32];
+        let challenge = [r as u8 + 1; 64];
         client.run_round(plan, &challenge);
         let (_, ok) = deliver(policy, leaf_count, |e, g, roots| client.deliver_roots(e, g, roots));
         delivered += ok;

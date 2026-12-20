@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use proto::Seed;
+use proto::{Seed, SessionId};
 use proto::driver::{ClientDriver, DriverOutcome};
 use proto::hold::HoldClient;
 use proto::hold_server::HoldConfig;
@@ -81,7 +81,7 @@ fn pair_from(settings: PipelineConfig, tag: u8) -> (PipelineServer, PipelineClie
 
 struct PipelineClient {
     fill: Option<Client>,
-    seed: Seed,
+    seed: SessionId,
     settings: PipelineConfig,
     hold: Option<HoldClient>,
     minis: VecDeque<Seed>,
@@ -671,7 +671,7 @@ fn client_rejects_another_protocol_version() {
     let hello = |version| {
         encode_server(&ServerMessage::Hello {
             version,
-            seed: [7u8; 32],
+            seed: [7u8; 64],
             block_count: BLOCKS,
             hold: config(10.0, None).hold_shape(),
         })
@@ -680,10 +680,10 @@ fn client_rejects_another_protocol_version() {
     assert!(error.contains("protocol version"), "{error}");
     let error = ClientDriver::default().handle_server_bytes(&hello(PROTOCOL_VERSION - 1)).err().unwrap();
     assert!(error.contains("protocol version"), "{error}");
-    let legacy = &hello(PROTOCOL_VERSION)[..41];
+    let legacy = &hello(PROTOCOL_VERSION)[..73];
     assert!(ClientDriver::default().handle_server_bytes(legacy).is_err());
     let mut broken = hello(PROTOCOL_VERSION);
-    broken[49..53].copy_from_slice(&7u32.to_le_bytes());
+    broken[81..85].copy_from_slice(&7u32.to_le_bytes());
     assert!(ClientDriver::default().handle_server_bytes(&broken).is_err());
     assert!(ClientDriver::default().handle_server_bytes(&hello(PROTOCOL_VERSION)).is_ok());
 }

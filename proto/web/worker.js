@@ -10,8 +10,8 @@ function post(type, payload) {
 function challengeAt(bytes, offset) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const round = view.getUint32(offset, true);
-  const steps = view.getUint32(offset + 49, true);
-  const deadline = view.getUint32(offset + 53, true);
+  const steps = view.getUint32(offset + 81, true);
+  const deadline = view.getUint32(offset + 85, true);
   return { round, kind: "заполнение", steps, deadline };
 }
 

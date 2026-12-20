@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::hold_server::{HoldConfig, HoldServer};
 use crate::protocol::{Checks, RoundPlan, ServerSession, SweepPlan};
 use crate::wire::{ClientMessage, HoldShape, HoldStatus, PROTOCOL_VERSION, RoundChallenge, ServerMessage};
-use crate::{Seed, StepKind};
+use crate::{RoundNumber, Seed, SessionId, StepKind};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Schedule {
@@ -99,7 +99,7 @@ impl ClientOverrides {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NextRound {
     pub round: u32,
-    pub challenge: Seed,
+    pub challenge: RoundNumber,
     pub plan: RoundPlan,
     pub deadline_at: f64,
 }
@@ -191,7 +191,7 @@ impl PipelineServer {
         })
     }
 
-    pub fn seed(&self) -> Seed {
+    pub fn seed(&self) -> SessionId {
         self.session.seed()
     }
 
@@ -251,9 +251,12 @@ impl PipelineServer {
         }
         let round = self.rounds_issued;
         self.rounds_issued += 1;
+        let mut challenge = [0u8; 64];
+        challenge[..32].copy_from_slice(&(self.challenges)());
+        challenge[32..].copy_from_slice(&(self.challenges)());
         NextRound {
             round,
-            challenge: (self.challenges)(),
+            challenge,
             plan,
             deadline_at,
         }
