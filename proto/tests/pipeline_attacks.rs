@@ -284,7 +284,7 @@ fn pipelined_commitments_match_the_sequential_reference() {
         }
         for reply in client.on_message(&message) {
             if let ClientMessage::Commit { commitment, .. } = &reply {
-                commits.push((commitment.final_state, commitment.arena_root));
+                commits.push(commitment.arena_root);
             }
             now += 1.0;
             inbox.extend(server.handle(reply, now));
@@ -298,7 +298,7 @@ fn pipelined_commitments_match_the_sequential_reference() {
         assert_eq!(n.round as usize, k);
         reference.run_round(&n.plan, &n.challenge);
         let c = reference.commit();
-        assert_eq!((c.final_state, c.arena_root), *commit, "round {k}");
+        assert_eq!(c.arena_root, *commit, "round {k}");
         let _ = reference.answer(&Checks { steps: vec![0] });
     }
 }

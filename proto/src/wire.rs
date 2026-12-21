@@ -1,8 +1,8 @@
 use crate::merkle::{Hash, WindowProof};
 use crate::protocol::{Answer, Checks, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide};
-use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, STATE_BYTES, RoundNumber, Seed, SessionId, State, StepKind};
+use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, RoundNumber, Seed, SessionId, StepKind};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const LEGACY_VERSION: u32 = 1;
 const MAX_CHECKS: usize = 256;
@@ -331,9 +331,7 @@ fn read_answer(r: &mut Reader) -> WireResult<Answer> {
 }
 
 fn read_commitment(r: &mut Reader) -> WireResult<Commitment> {
-    let final_state: State = r.array::<STATE_BYTES>()?;
     Ok(Commitment {
-        final_state,
         arena_root: r.array::<32>()?,
     })
 }
@@ -473,7 +471,6 @@ pub fn encode_client(message: &ClientMessage) -> Vec<u8> {
         ClientMessage::Commit { round, commitment } => {
             w.u8(1);
             w.u32(*round);
-            w.bytes(&commitment.final_state);
             w.bytes(&commitment.arena_root);
         }
         ClientMessage::Answer { round, answer } => {
@@ -489,7 +486,6 @@ pub fn encode_client(message: &ClientMessage) -> Vec<u8> {
         ClientMessage::MacroCommit { index, commitment } => {
             w.u8(5);
             w.u32(*index);
-            w.bytes(&commitment.final_state);
             w.bytes(&commitment.arena_root);
         }
         ClientMessage::MacroAnswer { index, answer } => {

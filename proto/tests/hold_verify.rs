@@ -57,7 +57,6 @@ struct Trace {
     plan: RoundPlan,
     old: Vec<Block>,
     new: Vec<Block>,
-    final_state: State,
     reads: Vec<Vec<(TreeSide, u64)>>,
 }
 
@@ -86,7 +85,6 @@ impl Sim {
                 plan: p.macro_plan(mini / per),
                 old: self.arena.clone(),
                 new: Vec::new(),
-                final_state: [0; 64],
                 reads: Vec::new(),
             });
         }
@@ -146,7 +144,6 @@ impl Sim {
         self.state = state;
         if position + 1 == per {
             trace.new = self.arena.clone();
-            trace.final_state = self.state;
         }
         let root = mini_root(&p, &self.arena, mini / per, position);
         self.prev_root = root;
@@ -321,7 +318,6 @@ fn play_macro(
     if let Some(c) = real.as_deref_mut() {
         let (_, real_commitment) = c.commit().unwrap();
         assert_eq!(real_commitment.arena_root, commitment.arena_root);
-        assert_eq!(real_commitment.final_state, commitment.final_state);
     }
     let out = run.server.on_commit(macro_index, commitment, run.now, &mut *run.fresh);
     let steps = out
@@ -345,7 +341,6 @@ fn play_macro(
 
 fn honest_commit(t: &Trace) -> Commitment {
     Commitment {
-        final_state: t.final_state,
         arena_root: tree(&t.new).root(),
     }
 }
@@ -384,7 +379,7 @@ fn honest_model_matches_real_client_and_is_accepted() {
 fn commit_with_block_changed_outside_window_is_rejected() {
     let r = verdict(
         Reads::Honest,
-        |t| Commitment { final_state: t.final_state, arena_root: tree(&outside_window_zeroed(t)).root() },
+        |t| Commitment { arena_root: tree(&outside_window_zeroed(t)).root() },
         |t, c| {
             let forged = outside_window_zeroed(t);
             build_answer(t, c, &Forge { commit_new: &forged, open_new: &forged, window_old_from_commit: false })
@@ -397,7 +392,7 @@ fn commit_with_block_changed_outside_window_is_rejected() {
 fn window_proof_built_from_the_forged_tree_is_rejected() {
     let r = verdict(
         Reads::Honest,
-        |t| Commitment { final_state: t.final_state, arena_root: tree(&outside_window_zeroed(t)).root() },
+        |t| Commitment { arena_root: tree(&outside_window_zeroed(t)).root() },
         |t, c| {
             let forged = outside_window_zeroed(t);
             build_answer(t, c, &Forge { commit_new: &forged, open_new: &forged, window_old_from_commit: true })
@@ -410,7 +405,7 @@ fn window_proof_built_from_the_forged_tree_is_rejected() {
 fn writes_opened_but_not_committed_are_rejected() {
     let r = verdict(
         Reads::Honest,
-        |t| Commitment { final_state: t.final_state, arena_root: tree(&t.old).root() },
+        |t| Commitment { arena_root: tree(&t.old).root() },
         |t, c| build_answer(t, c, &Forge { commit_new: &t.old, open_new: &t.new, window_old_from_commit: false }),
     );
     assert_rejected(r, "new openings not in new arena root");
@@ -432,7 +427,7 @@ fn committed_last_block_differing_from_the_computed_one_is_rejected() {
     .unwrap();
     let r = verdict_with_tag_roots(
         move |mini, _| forged_roots[mini as usize],
-        |t| Commitment { final_state: t.final_state, arena_root: tree(&tamper(t)).root() },
+        |t| Commitment { arena_root: tree(&tamper(t)).root() },
         |t, c| {
             let forged = tamper(t);
             build_answer(t, c, &Forge { commit_new: &forged, open_new: &forged, window_old_from_commit: false })
@@ -458,17 +453,14 @@ fn answer_without_step_proofs_is_rejected() {
 }
 
 #[test]
-fn committed_final_state_not_produced_by_the_last_step_is_rejected() {
-    let r = verdict(
-        Reads::Honest,
-        |t| {
-            let mut c = honest_commit(t);
-            c.final_state[0] ^= 1;
-            c
-        },
-        honest_answer,
-    );
-    assert_rejected(r, "last step does not match final state");
+fn macro_round_started_from_an_invented_state_is_rejected_at_its_first_step() {
+    let (mut run, _) = start(Reads::Honest, config());
+    for index in 0..2 {
+        play_macro(&mut run, index, None, honest_commit, honest_answer).unwrap();
+    }
+    run.sim.state[0] ^= 1;
+    let r = play_macro(&mut run, 2, None, honest_commit, honest_answer);
+    assert_rejected(r, "macro-round 2: step 0: ");
 }
 
 #[test]
@@ -513,7 +505,7 @@ fn failed_hold_session_ignores_further_messages_and_stays_failed() -> () {
         assert!(run.server.release_due(now, &mut *run.fresh).is_empty());
         assert!(run.server.tick(now, &mut *run.fresh).is_empty());
     }
-    let commitment = Commitment { final_state: [0; 64], arena_root: [0; 32] };
+    let commitment = Commitment { arena_root: [0; 32] };
     assert!(run.server.on_commit(0, commitment, run.now + 4000.0, &mut *run.fresh).is_empty());
     let empty = Answer { steps: Vec::new(), window: Default::default(), proofs: TreeProofs { old_arena: Vec::new(), new_arena: Vec::new() } };
     assert!(run.server.on_answer(0, &empty, run.now + 4000.0, &mut *run.fresh).is_empty());
@@ -552,7 +544,7 @@ fn old_openings_invented_outside_the_previous_root_are_rejected() {
         &mut run,
         0,
         None,
-        |t| Commitment { final_state: t.final_state, arena_root: tree(&splice(&real_old, &t.new, &write_window(&t.plan, BC))).root() },
+        |t| Commitment { arena_root: tree(&splice(&real_old, &t.new, &write_window(&t.plan, BC))).root() },
         |t, c| answer_with_invented_old(t, c, &real_old),
     );
     assert_rejected(r, "old openings not in previous arena root");
@@ -764,7 +756,7 @@ fn middle_of_mini_round_changed(t: &Trace) -> Vec<Block> {
 fn block_changed_inside_a_mini_round_after_its_tag_is_rejected() {
     let r = verdict(
         Reads::Honest,
-        |t| Commitment { final_state: t.final_state, arena_root: tree(&middle_of_mini_round_changed(t)).root() },
+        |t| Commitment { arena_root: tree(&middle_of_mini_round_changed(t)).root() },
         |t, c| {
             let changed = middle_of_mini_round_changed(t);
             let mut answer = build_answer(t, c, &Forge { commit_new: &changed, open_new: &changed, window_old_from_commit: false });

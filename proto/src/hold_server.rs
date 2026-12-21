@@ -87,7 +87,7 @@ fn open_block(opening: &LeafOpening, side: TreeSide, addr: u64) -> Option<&Block
 }
 
 impl HoldVerifier {
-    fn verify_step(&self, record: &MacroRecord, commitment: &Commitment, minis: &[Hash], proof: &StepProof) -> Result<(), String> {
+    fn verify_step(&self, record: &MacroRecord, minis: &[Hash], proof: &StepProof) -> Result<State, String> {
         let plan = &record.plan;
         let block_count = self.params.block_count;
         let mini_steps = self.params.mini_steps;
@@ -129,10 +129,7 @@ impl HoldVerifier {
         if written != w || open_block(&proof.after, TreeSide::New, w) != Some(&new) {
             return Err(format!("step {j}: written block not in new arena root"));
         }
-        if j + 1 == plan.steps && state != commitment.final_state {
-            return Err("last step does not match final state".to_string());
-        }
-        Ok(())
+        Ok(state)
     }
 
     /// Every tag must be the tag of its mini-round subtree root, and these roots must make up the new window
@@ -199,14 +196,18 @@ impl HoldVerifier {
             return Err("new openings not in new arena root".to_string());
         }
         self.verify_tags(record, answer)?;
+        let mut last_state = None;
         for (proof, &j) in answer.steps.iter().zip(&record.checks) {
             if proof.index != j {
                 return Err("answer for wrong step".to_string());
             }
-            self.verify_step(record, commitment, &answer.window.minis, proof)?;
+            let state = self.verify_step(record, &answer.window.minis, proof)?;
+            if j + 1 == record.plan.steps {
+                last_state = Some(state);
+            }
         }
+        self.final_state = last_state.ok_or("last step not checked")?;
         self.arena_root = commitment.arena_root;
-        self.final_state = commitment.final_state;
         self.last_mini_root = *answer.window.minis.last().ok_or("no mini-round roots")?;
         Ok(())
     }

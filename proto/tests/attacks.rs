@@ -189,7 +189,6 @@ impl Attacker {
         }
         self.end_arena = Some(working);
         Commitment {
-            final_state: self.final_state,
             arena_root: build_arena_tree(self.published()).root(),
         }
     }
@@ -346,10 +345,9 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
     for (round, plan) in plans.iter().enumerate() {
         client.run_round(plan, &challenge_for(round as u32));
         let commitment = client.commit();
-        transcript.update(&commitment.final_state);
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "8749e7a9a718b7362c4288d8a88e4865b06926e894f83ed36f9b9d37188e3837");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "4af0efab1b0dc4c17bef07694f6c1ff987b3907acf24325185e51899745d776b");
 }
 
 #[test]
@@ -393,7 +391,6 @@ fn next_round_cannot_start_before_previous_is_verified() -> () {
     server.begin_round(&challenge_for(0)).unwrap();
     server.accept_commitment(
         Commitment {
-            final_state: [0u8; 64],
             arena_root: [0u8; 32],
         },
         4,
@@ -447,15 +444,15 @@ fn unchanged_arena_root_is_rejected() -> () {
 }
 
 #[test]
-fn commitment_with_wrong_final_state_is_rejected() -> () {
-    let (mut client, mut server) = start_session();
-    let challenge = challenge_for(0);
-    let plan = server.begin_round(&challenge).unwrap();
-    client.run_round(&plan, &challenge);
-    let mut commitment = client.commit();
-    commitment.final_state[0] ^= 1;
-    let checks = server.accept_commitment(commitment, 16);
-    assert_eq!(server.verify(&client.answer(&checks)), Err("last step does not match final state".to_string()));
+fn round_started_from_an_invented_state_is_rejected_at_its_first_step() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    for round in 0..2 {
+        assert_eq!(run_attacker_round(&mut attacker, &mut server, &challenge_for(round)), Ok(()));
+    }
+    attacker.final_state[0] ^= 1;
+    let verdict = run_attacker_round(&mut attacker, &mut server, &challenge_for(2));
+    assert!(verdict.as_ref().is_err_and(|e| e.starts_with("step 0: ")), "{verdict:?}");
 }
 
 #[test]

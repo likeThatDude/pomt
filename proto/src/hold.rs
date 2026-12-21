@@ -283,7 +283,6 @@ impl HoldClient {
         );
         self.last_feed = feed.map(|f| f.stats).unwrap_or_default();
         let commitment = Commitment {
-            final_state: self.state,
             arena_root: self.tree.overlay_root(&overlay),
         };
         work.overlay = Some(overlay);

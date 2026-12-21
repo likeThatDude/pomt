@@ -20,7 +20,7 @@ fn sample_messages() -> Vec<Vec<u8>> {
     vec![
         encode_client(&ClientMessage::Ready { version: PROTOCOL_VERSION }),
         encode_client(&ClientMessage::Tag { index: 7, tag: [9; 32] }),
-        encode_client(&ClientMessage::MacroCommit { index: 1, commitment: Commitment { final_state: [1; 64], arena_root: [2; 32] } }),
+        encode_client(&ClientMessage::MacroCommit { index: 1, commitment: Commitment { arena_root: [2; 32] } }),
         encode_client(&ClientMessage::MacroAnswer { index: 1, answer: sample_answer() }),
         encode_client(&ClientMessage::Answer { round: 3, answer: sample_answer() }),
     ]

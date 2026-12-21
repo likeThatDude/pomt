@@ -336,7 +336,6 @@ impl Lazy {
         }
         let new_tree = tree(&self.arena);
         let commitment = Commitment {
-            final_state: state,
             arena_root: new_tree.root(),
         };
         self.state = state;

@@ -38,7 +38,6 @@ pub struct StepProof {
 
 #[derive(Clone, Copy)]
 pub struct Commitment {
-    pub final_state: State,
     pub arena_root: Hash,
 }
 
@@ -326,7 +325,6 @@ impl Client {
         let overlay = self.tree.compute_overlay_with(dirty, ArenaLeaves(&self.arena), |g| feed.as_ref().and_then(|f| f.root(g)));
         self.last_feed = feed.map(|f| f.stats).unwrap_or_default();
         let commitment = Commitment {
-            final_state: self.state,
             arena_root: self.tree.overlay_root(&overlay),
         };
         self.overlay = Some(overlay);
@@ -612,7 +610,7 @@ impl ServerSession {
         Some(&opening.blocks[first..first + len])
     }
 
-    fn verify_step(&self, plan: &RoundPlan, proof: &StepProof, commitment: &Commitment) -> Result<(), String> {
+    fn verify_step(&self, plan: &RoundPlan, proof: &StepProof) -> Result<State, String> {
         let j = proof.index;
         let n = self.block_count;
         let w = plan.kind.write_position(j, n);
@@ -647,10 +645,7 @@ impl ServerSession {
         if written.addr != w || Self::open_lines(&proof.after, TreeSide::New, w, written.len) != Some(written.new_lines()) {
             return Err(format!("step {j}: written block not in new arena root"));
         }
-        if j + 1 == plan.steps && state != commitment.final_state {
-            return Err("last step does not match final state".to_string());
-        }
-        Ok(())
+        Ok(state)
     }
 
     fn verify_window(&self, plan: &RoundPlan, answer: &Answer, commitment: &Commitment) -> Result<(), String> {
@@ -703,14 +698,18 @@ impl ServerSession {
         }
         self.verify_window(&plan, answer, &commitment)?;
         self.verify_memberships(answer, &commitment)?;
+        let mut last_state = None;
         for (proof, &j) in answer.steps.iter().zip(&checks.steps) {
             if proof.index != j {
                 return Err("answer for wrong step".to_string());
             }
-            self.verify_step(&plan, proof, &commitment)?;
+            let state = self.verify_step(&plan, proof)?;
+            if j + 1 == plan.steps {
+                last_state = Some(state);
+            }
         }
+        self.final_state = last_state.ok_or("last step not checked")?;
         self.arena_root = Some(commitment.arena_root);
-        self.final_state = commitment.final_state;
         Ok(())
     }
 }

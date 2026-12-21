@@ -892,7 +892,7 @@ fn late_macro_commitment_is_rejected_by_the_hold_server_itself_without_a_tick() 
     }
     assert!(hold.outcome().is_none());
     let late = (per - 1) as f64 * settings.hold.period_ms + settings.hold.hard_ms + 1.0;
-    let reply = hold.on_commit(0, proto::protocol::Commitment { final_state: [0u8; 64], arena_root: [0u8; 32] }, late, &mut fresh);
+    let reply = hold.on_commit(0, proto::protocol::Commitment { arena_root: [0u8; 32] }, late, &mut fresh);
     assert!(matches!(reply.as_slice(), [ToClient::Done { accepted: false, .. }]));
     assert_eq!(hold.outcome(), Some(&Err("macro-round 0: commitment deadline missed".to_string())));
 }
@@ -963,7 +963,7 @@ fn tagged_server(macros: u64, seed: u64) -> (HoldServer, Box<dyn FnMut() -> Seed
 }
 
 fn zero_commitment() -> proto::protocol::Commitment {
-    proto::protocol::Commitment { final_state: [0u8; 64], arena_root: [0u8; 32] }
+    proto::protocol::Commitment { arena_root: [0u8; 32] }
 }
 
 #[test]
