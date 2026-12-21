@@ -7,7 +7,7 @@
 <style>
   :root {
     --surface-0: #f5f6f8; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
-    --grid: #e7e7e7; --axis: #c2c2c2; --series-1: #257de0; --series-2: #f47230; --network: #9e9e9e;
+    --grid: #e7e7e7; --axis: #c2c2c2; --series-1: #257de0; --series-1-second: #0d4385; --series-2: #f47230; --network: #9e9e9e;
     --good: #0aac23; --good-text: #006c10; --critical: #dc3c3d; --accent: #257de0;
   }
   * { box-sizing: border-box; }
@@ -59,8 +59,8 @@
   .legend { font-size: 12px; color: var(--text-secondary); display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 4px; }
   .legend .dash { display: inline-block; width: 14px; height: 0; border-top: 2px dashed var(--text-secondary); vertical-align: 3px; margin-right: 4px; }
   .chart-wrap { position: relative; }
-  #chart { min-height: 210px; }
-  #chart svg { display: block; width: 100%; height: 210px; }
+  #chart { min-height: 276px; }
+  #chart svg { display: block; width: 100%; height: 276px; }
   #status-detail { min-height: 2.9em; }
   #stat-fill .stat-body { min-height: 10.5em; }
   #stat-hold .stat-body { min-height: 10.5em; }
@@ -68,7 +68,8 @@
   .stat-table td:first-child { width: 58%; }
   html { overflow-anchor: none; }
   #chart text { font-size: 11px; fill: var(--text-secondary); }
-  #chart .deadline-label { font-size: 11px; font-weight: 600; fill: var(--text-primary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; }
+  #chart .deadline-label { font-size: 11px; font-weight: 600; fill: var(--text-primary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 5px; }
+  #chart .section-label { font-weight: 600; fill: var(--text-primary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 5px; }
   #chart .empty { font-size: 13px; fill: var(--text-secondary); }
   #tip { position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
     border: 1px solid var(--grid); border-radius: 8px; padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; box-shadow: 0 2px 6px rgba(0,0,0,.1); }
@@ -131,18 +132,18 @@
   <p class="title">Сколько длится</p>
   <div class="phases">
     <div class="phase"><div class="value"><span id="t-prep">0,0</span> <small>с</small></div><div class="name">подготовка</div></div>
-    <div class="phase"><div class="value"><span id="t-fill">0,0</span> <small>с</small></div><div class="name"><span class="swatch" style="background:var(--series-1)"></span>заполнение</div></div>
+    <div class="phase"><div class="value"><span id="t-fill">0,0</span> <small>с</small></div><div class="name">заполнение</div><div class="name"><span class="swatch" style="background:var(--series-1)"></span>1-й проход <span id="t-pass-1">0,0</span> с</div><div class="name"><span class="swatch" style="background:var(--series-1-second)"></span>2-й проход <span id="t-pass-2">0,0</span> с</div></div>
     <div class="phase"><div class="value"><span id="t-session">0,0</span> <small>с</small></div><div class="name"><span class="swatch" style="background:var(--series-2)"></span>удержание</div></div>
     <div class="phase"><div class="value"><span id="t-total">0,0</span> <small>с</small></div><div class="name">всего</div></div>
   </div>
-  <div class="timeline"><div id="bar-prep" style="background:var(--axis)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
+  <div class="timeline"><div id="bar-prep" style="background:var(--axis)"></div><div id="bar-fill" style="background:var(--series-1)"></div><div id="bar-fill-second" style="background:var(--series-1-second)"></div><div id="bar-session" style="background:var(--series-2)"></div></div>
 </section>
 
 <section class="card">
   <p class="title">Время каждого раунда и его срок, мс</p>
-  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание (мини-раунды)</span><span><span class="swatch" style="background:var(--network)"></span>сеть</span><span><span class="dash"></span>срок раунда заполнения или окно L метки удержания</span></div>
+  <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение, 1-й проход</span><span><span class="swatch" style="background:var(--series-1-second)"></span>заполнение, 2-й проход</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание (мини-раунды)</span><span><span class="swatch" style="background:var(--network)"></span>сеть</span><span><span class="dash"></span>срок раунда заполнения или окно L метки удержания</span></div>
   <div class="chart-wrap" id="viz"><div id="chart"></div><div id="tip"></div></div>
-  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. <b>Удержание</b>: сервер каждые несколько десятков миллисекунд присылает новое число, устройство отвечает на него меткой, и ответить можно, только если весь массив лежит в памяти. Цветная часть столбика: сколько устройство считало раунд, серая сверху: сеть (у удержания: задержка метки на сервере за вычетом счёта). Пунктир: срок раунда заполнения или окно L для меток удержания. Метка позже окна не валит проверку, но это время не засчитывается, и удержание растягивается.</p>
+  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. 1-й проход записывает весь массив, 2-й переписывает его заново. <b>Удержание</b>: сервер каждые несколько десятков миллисекунд присылает новое число, устройство отвечает на него меткой, и ответить можно, только если весь массив лежит в памяти. Цветная часть столбика: сколько устройство считало раунд, серая сверху: сеть (у удержания: задержка метки на сервере за вычетом счёта). Пунктир: срок раунда заполнения или окно L для меток удержания. Вертикальные линии делят график на участки. В начале удержания окно широкое: сервер измеряет задержку сети, а потом подстраивает окно под неё, это отмечено надписью «алгоритм адаптировался». Метка позже окна не валит проверку, но это время не засчитывается, и удержание растягивается.</p>
 </section>
 
 <section class="card">
@@ -202,11 +203,30 @@ function niceCeiling(value) {
   for (const m of [1, 2, 2.5, 5, 10]) if (m * step >= value) return m * step;
   return 10 * step;
 }
+function chartSections() {
+  const sections = [];
+  let holdWindow = null, adapted = false;
+  roundsData.forEach((r, i) => {
+    const previous = roundsData[i - 1];
+    if (r.kind === "заполнение") {
+      if (!previous || previous.pass !== r.pass) sections.push({ index: i, text: `заполнение, ${r.pass}-й проход` });
+      return;
+    }
+    if (holdWindow === null) {
+      holdWindow = r.deadline;
+      sections.push({ index: i, text: `удержание: измеряем сеть, окно ${r.deadline} мс` });
+    } else if (!adapted && r.deadline !== holdWindow) {
+      adapted = true;
+      sections.push({ index: i, text: `алгоритм адаптировался: окно ${r.deadline} мс` });
+    }
+  });
+  return sections;
+}
 function drawChart() {
   const chart = document.getElementById("chart");
   const previous = chart.firstChild;
-  const width = chart.clientWidth || 600, height = 210;
-  const left = 40, right = 6, top = 8, bottom = 20;
+  const width = chart.clientWidth || 600, height = 276;
+  const left = 40, right = 6, top = 74, bottom = 20;
   const maxMs = roundsData.length ? niceCeiling(Math.max(...roundsData.map(r => Math.max(r.ms + (r.net ?? 0), r.deadline))) * 1.05) : 2000;
   const plotW = width - left - right, plotH = height - top - bottom;
   const y = v => top + plotH - (v / maxMs) * plotH;
@@ -229,7 +249,7 @@ function drawChart() {
     const barW = Math.max(slot - 2, 1);
     const h = Math.max(y(0) - y(r.ms), 1);
     svg.appendChild(svgNode("rect", { x, y: y(r.ms), width: barW, height: h, rx: Math.min(3, barW / 2),
-      fill: r.kind === "заполнение" ? "var(--series-1)" : "var(--series-2)" }));
+      fill: r.kind !== "заполнение" ? "var(--series-2)" : r.pass === 2 ? "var(--series-1-second)" : "var(--series-1)" }));
     if (r.net) {
       const netH = Math.max(y(r.ms) - y(r.ms + r.net) - 2, 1);
       svg.appendChild(svgNode("rect", { x, y: y(r.ms + r.net), width: barW, height: netH, rx: Math.min(3, barW / 2), fill: "var(--network)" }));
@@ -240,7 +260,7 @@ function drawChart() {
     const show = (e) => {
       const tip = document.getElementById("tip");
       const net = r.net ?? 0;
-      const name = r.kind === "заполнение" ? `раунд ${r.round}, заполнение` : `мини-раунд ${r.round}, удержание`;
+      const name = r.kind === "заполнение" ? `раунд ${r.round}, заполнение, ${r.pass}-й проход` : `мини-раунд ${r.round}, удержание`;
       const limit = r.kind === "заполнение" ? "срока" : "окна";
       tip.textContent = `${name}: счёт ${Math.round(r.ms)} + сеть ${Math.round(net)} = ${Math.round(r.ms + net)} мс из ${limit} ${r.deadline} (${Math.round((r.ms + net) / r.deadline * 100)}%)`;
       tip.style.display = "block";
@@ -252,6 +272,15 @@ function drawChart() {
     hit.addEventListener("pointerdown", show);
     hit.addEventListener("pointerleave", () => { document.getElementById("tip").style.display = "none"; });
     svg.appendChild(hit);
+  });
+  chartSections().forEach((section, row) => {
+    const x = left + section.index * slot - 1;
+    const labelY = 12 + row * 16;
+    svg.appendChild(svgNode("line", { x1: x, x2: x, y1: labelY - 9, y2: y(0), stroke: "var(--text-secondary)", "stroke-width": 1, "pointer-events": "none" }));
+    const labelX = Math.max(0, Math.min(x + 5, width - section.text.length * 6.5));
+    const label = svgNode("text", { x: labelX, y: labelY, class: "section-label" });
+    label.textContent = section.text;
+    svg.appendChild(label);
   });
   roundsData.forEach((r, i) => {
     if (i > 0 && roundsData[i - 1].deadline === r.deadline && roundsData[i - 1].kind === r.kind) return;
@@ -276,7 +305,7 @@ function queueChart() {
   requestAnimationFrame(() => { chartQueued = false; drawChart(); });
 }
 window.addEventListener("resize", drawChart);
-const phaseMarks = { start: 0, fill: 0, session: 0, end: 0 };
+const phaseMarks = { start: 0, fill: 0, secondPass: 0, session: 0, end: 0 };
 function seconds(ms) { return (Math.max(ms, 0) / 1000).toFixed(1).replace(".", ","); }
 function drawPhases() {
   if (!phaseMarks.start) return;
@@ -287,11 +316,15 @@ function drawPhases() {
   const fill = phaseMarks.fill ? sessionAt - phaseMarks.fill : 0;
   const session = phaseMarks.session ? now - phaseMarks.session : 0;
   const total = now - phaseMarks.start;
+  const secondPass = phaseMarks.secondPass ? sessionAt - phaseMarks.secondPass : 0;
+  const firstPass = fill - secondPass;
   document.getElementById("t-prep").textContent = seconds(prep);
   document.getElementById("t-fill").textContent = seconds(fill);
+  document.getElementById("t-pass-1").textContent = seconds(firstPass);
+  document.getElementById("t-pass-2").textContent = seconds(secondPass);
   document.getElementById("t-session").textContent = seconds(session);
   document.getElementById("t-total").textContent = seconds(total);
-  for (const [id, part] of [["bar-prep", prep], ["bar-fill", fill], ["bar-session", session]]) {
+  for (const [id, part] of [["bar-prep", prep], ["bar-fill", firstPass], ["bar-fill-second", secondPass], ["bar-session", session]]) {
     document.getElementById(id).style.flexGrow = String(Math.max(part, 0));
   }
 }
@@ -360,7 +393,7 @@ document.getElementById("start").onclick = () => {
   lastTraffic = { sent: 0, received: 0 };
   trafficSamples = [];
   drawTraffic();
-  Object.assign(phaseMarks, { start: performance.now(), fill: 0, session: 0, end: 0 });
+  Object.assign(phaseMarks, { start: performance.now(), fill: 0, secondPass: 0, session: 0, end: 0 });
   const phaseTimer = setInterval(() => { drawPhases(); drawTraffic(); }, 200);
   drawPhases();
   drawChart();
@@ -401,13 +434,14 @@ document.getElementById("start").onclick = () => {
     if (m.type === "round") {
       const fill = m.kind === "заполнение";
       if (!phaseMarks.fill) phaseMarks.fill = performance.now() - m.computeMs;
+      if (m.pass === 2 && !phaseMarks.secondPass) phaseMarks.secondPass = performance.now() - m.computeMs;
       if (!fill && !phaseMarks.session) phaseMarks.session = performance.now() - m.computeMs;
       if (fill) rounds += 1; else minis += 1;
       peakMb = Math.max(peakMb, m.memoryMb);
       if (fill) fillMs += m.computeMs; else sessionMs += m.computeMs;
       worstRatio = Math.max(worstRatio, m.computeMs / m.deadline);
-      if (fill) write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + ожидание ${m.waitMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}, второй поток ${m.hashedAside} из ${m.groups} групп) из ${m.deadline} мс, память ${m.memoryMb} МБ`);
-      roundsData.push({ round: m.round, kind: m.kind, ms: m.computeMs, deadline: m.deadline });
+      if (fill) write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + ожидание ${m.waitMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}, второй поток ${m.hashedAside} из ${m.groups} групп) из ${m.deadline} мс, память ${m.memoryMb} МБ, проход ${m.pass}`);
+      roundsData.push({ round: m.round, kind: m.kind, pass: m.pass, ms: m.computeMs, deadline: m.deadline });
       const statKind = phaseKey(m.kind);
       phaseStats[statKind].rounds += 1;
       phaseStats[statKind].computeSum += m.computeMs;
@@ -415,7 +449,7 @@ document.getElementById("start").onclick = () => {
       drawPhaseStats(statKind);
       queueChart();
       const elapsed = `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ`;
-      if (fill) setStatus("running", "…", `Заполнение массива: раунд ${m.round}`, `${elapsed}, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
+      if (fill) setStatus("running", "…", `Заполнение массива, ${m.pass}-й проход: раунд ${m.round}`, `${elapsed}, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
       else setStatus("running", "…", `Удержание памяти: мини-раунд ${m.round}`, `${elapsed}, последний мини-раунд ${Math.round(m.computeMs)} мс, окно ${m.deadline} мс`);
     } else if (m.type === "hold") {
       const st = phaseStats.hold;

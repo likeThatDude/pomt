@@ -168,7 +168,7 @@ fn quarter_round(s: &mut [u64; 8], a: usize, b: usize, c: usize, d: usize) {
 }
 
 #[inline(always)]
-fn permute_state(s: &mut [u64; 8]) {
+fn pomt_mix(s: &mut [u64; 8]) {
     for _ in 0..2 {
         quarter_round(s, 0, 1, 2, 3);
         quarter_round(s, 4, 5, 6, 7);
@@ -199,7 +199,7 @@ fn mix_light(state: &mut State, block: &Block) {
     for (k, word) in s.iter_mut().enumerate() {
         *word ^= read_word(block, k);
     }
-    permute_state(&mut s);
+    pomt_mix(&mut s);
     store_state(state, &s);
 }
 
@@ -263,7 +263,7 @@ const WRITE_TWEAK: u64 = 0x5752_4954_455f_5631;
 pub fn state_after_write(new: &Block) -> State {
     let mut next = load_state(new);
     next[7] ^= WRITE_TWEAK;
-    permute_state(&mut next);
+    pomt_mix(&mut next);
     let mut state = [0u8; STATE_BYTES];
     store_state(&mut state, &next);
     state
@@ -276,7 +276,7 @@ fn write_light(state: &mut State, old: &Block) -> Block {
         *word ^= read_word(old, k);
     }
     let mut mixed = input;
-    permute_state(&mut mixed);
+    pomt_mix(&mut mixed);
     let mut next = [0u64; 8];
     for k in 0..8 {
         next[k] = mixed[k] ^ input[k];
@@ -338,7 +338,7 @@ pub fn step_core<'a>(
         let block = read_value(next_read_address(&acc, block_count))?;
         absorb_read(&mut acc, block, k);
     }
-    permute_state(&mut acc);
+    pomt_mix(&mut acc);
     store_state(state, &acc);
     let old = old_value(w)?;
     let new = write_light(state, &old);
@@ -450,7 +450,7 @@ pub fn sweep_line_step_core<'a>(
         for k in 0..8 {
             s[k] ^= sum[k];
         }
-        permute_state(&mut s);
+        pomt_mix(&mut s);
         store_state(state, &s);
     }
     let old = old_value(index)?;
@@ -471,35 +471,46 @@ pub fn read_session_labels(id: &SessionId) -> SessionLabels {
     }
 }
 
-pub fn state_after_node(node: &Node, label: u64) -> State {
-    let mut s = [0u64; 8];
-    for (k, line) in node.iter().enumerate() {
-        for (w, word) in s.iter_mut().enumerate() {
-            *word = word.wrapping_add(read_word(line, w).rotate_left(16 * k as u32 + 22));
-        }
+#[inline(always)]
+fn fold_shift(position: usize, count: usize) -> u32 {
+    (64 / count * position + 3) as u32
+}
+
+#[inline(always)]
+fn add_shifted(sum: &mut [u64; 8], words: &[u64; 8], shift: u32) {
+    for (acc, word) in sum.iter_mut().zip(words) {
+        *acc = acc.wrapping_add(word.rotate_left(shift));
     }
+}
+
+#[inline(always)]
+fn pomt_fold(blocks: &[[u64; 8]; NODE_LINES]) -> [u64; 8] {
+    let mut folded = [0u64; 8];
+    for (k, block) in blocks.iter().enumerate() {
+        add_shifted(&mut folded, block, fold_shift(k, NODE_LINES));
+    }
+    folded
+}
+
+pub fn state_after_node(node: &Node, label: u64) -> State {
+    let mut s = pomt_fold(&node.each_ref().map(load_state));
     s[7] ^= label;
-    permute_state(&mut s);
+    pomt_mix(&mut s);
     let mut state = [0u8; STATE_BYTES];
     store_state(&mut state, &s);
     state
 }
 
-#[inline(always)]
-fn line_turn(reference: usize, line: usize) -> u32 {
-    ((7 * reference + 1 + 13 * line) % 64) as u32
-}
-
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn permute_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
-    permute_state(a);
-    permute_state(b);
+fn pomt_mix_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
+    pomt_mix(a);
+    pomt_mix(b);
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn permute_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
+fn pomt_mix_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
     use core::arch::wasm32::*;
     #[inline(always)]
     fn qr(s: &mut [v128; 8], a: usize, b: usize, c: usize, d: usize) {
@@ -540,7 +551,7 @@ pub fn node_step_core<'a>(
 ) -> Option<(u64, Node, Node)> {
     apply_round_keys(state, keys);
     let mut digest = load_state(state);
-    permute_state(&mut digest);
+    pomt_mix(&mut digest);
     let mut sums = [[0u64; 8]; NODE_LINES];
     if index > 0 && refs > 0 {
         let count = sweep_read_count(refs) as usize;
@@ -560,20 +571,18 @@ pub fn node_step_core<'a>(
             }
         }
         std::hint::black_box(touched);
-        for (r, node) in nodes.iter().take(count).enumerate() {
-            for (l, line) in node.iter().enumerate() {
-                let turn = line_turn(r, l);
-                for (w, acc) in sums[l].iter_mut().enumerate() {
-                    *acc = acc.wrapping_add(read_word(line, w).rotate_left(turn));
-                }
+        let mut shift = fold_shift(0, count);
+        let gap = fold_shift(1, count) - shift;
+        for node in nodes.iter().take(count) {
+            for (sum, line) in sums.iter_mut().zip(node.iter()) {
+                add_shifted(sum, &load_state(line), shift);
             }
+            shift += gap;
         }
-        for (l, sum) in sums.iter().enumerate() {
-            for (w, word) in digest.iter_mut().enumerate() {
-                *word ^= sum[w].rotate_left(16 * l as u32);
-            }
+        for (word, read) in digest.iter_mut().zip(pomt_fold(&sums)) {
+            *word ^= read;
         }
-        permute_state(&mut digest);
+        pomt_mix(&mut digest);
     }
     let old = old_node(index)?;
     let mut new = [[0u8; BLOCK_BYTES]; NODE_LINES];
@@ -588,9 +597,9 @@ pub fn node_step_core<'a>(
     {
         let (first, second) = y.split_at_mut(2);
         let (a, b) = first.split_at_mut(1);
-        permute_pair(&mut a[0], &mut b[0]);
+        pomt_mix_pair(&mut a[0], &mut b[0]);
         let (c, d) = second.split_at_mut(1);
-        permute_pair(&mut c[0], &mut d[0]);
+        pomt_mix_pair(&mut c[0], &mut d[0]);
     }
     for l in 0..NODE_LINES {
         for w in 0..8 {
@@ -721,7 +730,7 @@ mod tests {
         s[a] = s[a].wrapping_sub(s[b]);
     }
 
-    fn inverse_permute(state: &State) -> State {
+    fn inverse_pomt_mix(state: &State) -> State {
         let mut s = load_state(state);
         for _ in 0..2 {
             inverse_quarter_round(&mut s, 4, 1, 6, 3);
@@ -740,7 +749,7 @@ mod tests {
         let original = state;
         mix_light(&mut state, &[0u8; BLOCK_BYTES]);
         assert_ne!(state, original);
-        assert_eq!(inverse_permute(&state), original);
+        assert_eq!(inverse_pomt_mix(&state), original);
     }
 
     #[test]
@@ -750,7 +759,7 @@ mod tests {
             let old: Block = *absorb_challenge(&[seed_byte.wrapping_add(100); STATE_BYTES], &[7u8; 32]).first_chunk().unwrap();
             let mut state = state_before;
             let new = write_light(&mut state, &old);
-            let undone = inverse_permute(&new);
+            let undone = inverse_pomt_mix(&new);
             let mut recovered = [0u8; BLOCK_BYTES];
             for k in 0..BLOCK_BYTES {
                 recovered[k] = undone[k] ^ state_before[k];
@@ -1051,8 +1060,8 @@ mod tests {
             let (new, _) = run_node(&state, 77, &refs, &old);
             let (zero_new, _) = run_node(&state, 77, &refs, &[[0u8; 64]; 4]);
             for l in 0..NODE_LINES {
-                let undone = inverse_permute(&new[l]);
-                let zero_undone = inverse_permute(&zero_new[l]);
+                let undone = inverse_pomt_mix(&new[l]);
+                let zero_undone = inverse_pomt_mix(&zero_new[l]);
                 let mut guess = [0u8; 64];
                 for k in 0..64 {
                     guess[k] = undone[k] ^ zero_undone[k];
@@ -1128,7 +1137,7 @@ mod tests {
             seen.push(a);
             read_nodes.get(seen.len() - 1).map(|node| &node[..])
         };
-        let (_, _, new) = node_step_core(&mut state, index, 8, VECTOR_KEYS, &labels, read_node, |_| Some(old)).unwrap();
+        let (_, _, new) = node_step_core(&mut state, index, addresses.len().max(1) as u32, VECTOR_KEYS, &labels, read_node, |_| Some(old)).unwrap();
         assert_eq!(seen, addresses);
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(new.map(|line| hex(&line)), lines);
@@ -1141,13 +1150,38 @@ mod tests {
             1_000_003,
             &[660763, 828298, 945582, 660832, 130966, 25299, 679529, 722206],
             [
-                "9df8261cd3e252d03b01ed8a3f64ccd0e62e9db57146555112eada6437ad0813da55d564686366876e7fa531c818e5f63b14e11046f3bd8baec5353b66328acd",
-                "2ed545fee5101ef2623acd9b188c65b7629c5568038dd0281b3fc3f7144d979613f618b794a89d4a99dd7102e5d373d2d28cbd666fd1815b2871a9a38be6e176",
-                "33d48f0ab538635802132cfdfd4b97d9c82de92fbfeb11f6637eb9dca2f4d7bcd9e899ffdcd15e599ca621188d10f3e8b8debf8887abb4a57cfb93bbd211c6a8",
-                "7a420752d6bcfb1f3d893582d47e546a0d4281e984e6f1591aabd88eba255b7019d7f35f11e28eebcb62416d8088cd46975564bc5a12da3bb5a29a9a4599f811",
+                "fe8a9d6e93b5b104f2a190eaec5b78cd6949a47d37f414a9becb6663403781189ed8f5f832d49dde93a21be2a7aedc7933b55ad07f75d5986e92d41dddf8fbf4",
+                "8df6c721765f0106df7d724ea9263734545e69d3137b31c97c0600d064e8b9f26cc9ee139f5ee6bf1ad6caf935e4c40e0e51bc2706b1b01c04f562d66cfbacb1",
+                "7cb176785292d81c17a5ab89d4689dab6b341fcc72bda9a0a0a9be2f08ba0faccaf4920f9781d316d0c6977f99015b442bcb67703543fb6cf050a726fcdc209f",
+                "a0628d26aff20701d46056d116e94b97bb00fd1c0d1c3029f14465fed85b5c21bc040e650c459aea5cc02581f5bf606106cf55c315aa60aa648af9d424e7c03a",
             ],
-            "caa201ef1e66ae38d00074416746b38baf70b2c58fcc68cf542188838296b33029087a94b3e5e611c16e50c679031811c2a1152b17dc2af5dac03ab7a40cf00e",
+            "5d3aa8df75a6b17ae2532bf11ef9e973448877c1abce43edbc2bde4c34579047475d46552e10896e8987db1f211d6daf5805f640c7d4d7332714518244945381",
         );
+    }
+
+    #[test]
+    fn step_with_four_reads_matches_the_independent_vector() -> () {
+        assert_step_vector(
+            1_000_003,
+            &[660763, 828298, 945582, 660832],
+            [
+                "b26ff9c61c14bc31faf396367c33f9c62736b6aec68f0de9fdcec8c38c93fb77c1b6657b682733915947b1df39766d4190e3d58ea04e4880033695233ae83ce8",
+                "beb3a8e947a59846a2c4366566f34b54ee8772aebd9f7fa1dec433ce845cbaefb377b2bbff9184b13982e02143739e20c28b2b4e6c26a4dd450c7ffde3d0b281",
+                "f05b564b17dc1af474eef9048fdcd10f0bb37b3b9389fa9410befbe28c5f6626e5bef9647c8aa1336e64eee63b3c9dba609db236ecc8dc36ed016000a8156d4c",
+                "dd793ad9848ada43c990695d14a53387029e137a189b68e62994ca4c445591b7dee5e6f90bc166f8b37f2cb9154aaade4398add12ed04d18f39de997ce77ad23",
+            ],
+            "c3efa7b49aa03c9b56702ab7336d316d0df54a408a52143847afbe4b3bf404a6b946d184858f9c28dbbbc8d6bbc90fe322ffe5f8f5d6005deed76b490dd2e492",
+        );
+    }
+
+    #[test]
+    fn fold_shifts_are_distinct_and_never_zero() -> () {
+        assert_eq!([0, 1, 2, 3].map(|k| fold_shift(k, 4)), [3, 19, 35, 51]);
+        for count in 1..=MAX_SWEEP_REFS as usize {
+            let shifts: std::collections::HashSet<u32> = (0..count).map(|k| fold_shift(k, count) % 64).collect();
+            assert_eq!(shifts.len(), count, "{count} inputs");
+            assert!(!shifts.contains(&0), "{count} inputs");
+        }
     }
 
     #[test]
@@ -1161,7 +1195,7 @@ mod tests {
                 "424eacf224aa05fa0c6c0eb300750fd928a354d09adba20207a174fcf9db19bda87dd0e39a2397a6c3d7974b352399e3f386f0aec4b571a6cc8db7c871fcaa83",
                 "ec1881a6171c5b8ef10ed154d940e7830a2bf7314ae1246a92aea31d195892f4e3d7e7b34d168738eb891a63fbb18d7a788eb9d17570ea476489bc433f5cbd34",
             ],
-            "ed36a4d59d44e4450bcaf16ff033381c1287cf9a67dd3af5161d4eef3d1a0333a0cba97c6afa6f46cd7a5630a232b69a5a1852cbc13725e4915525bcaa2bf013",
+            "2f41cf7bb4b73a2696369fad07bed87459f4a695abcdb9efe62771241989940095d2f8a2e42d8d85524bf75c46b178adafc170ef34607a9929096a180c055d6e",
         );
     }
 

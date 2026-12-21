@@ -10,9 +10,10 @@ function post(type, payload) {
 function challengeAt(bytes, offset) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const round = view.getUint32(offset, true);
+  const start = Number(view.getBigUint64(offset + 73, true));
   const steps = view.getUint32(offset + 81, true);
   const deadline = view.getUint32(offset + 85, true);
-  return { round, kind: "заполнение", steps, deadline };
+  return { round, kind: "заполнение", start, steps, deadline };
 }
 
 function nextChallenge(bytes) {
@@ -87,6 +88,7 @@ async function run(url, module, useHasher) {
   const outbox = () => new Uint8Array(api.memory.buffer, api.pow_outbox_ptr(), api.pow_outbox_len()).slice();
   let lastCommit = null;
   let fillChallenge = null;
+  let fillPass = 0;
   let window = 0;
   const flush = (ms) => {
     while (api.pow_next_out() === 1) {
@@ -104,7 +106,7 @@ async function run(url, module, useHasher) {
         else if (hashing.on && api.pow_last_feed(2) * 5 < api.pow_last_feed(0) * 4) hasher.restart();
         const computeMs = api.pow_last_steps_ms() + api.pow_last_wait_ms() + api.pow_last_commit_ms();
         lastCommit = { at: performance.now(), kind: "заполнение", round: fillChallenge.round, computeMs, deadline: fillChallenge.deadline };
-        post("round", { round: fillChallenge.round, kind: "заполнение", steps: fillChallenge.steps, deadline: fillChallenge.deadline, computeMs, stepsMs: api.pow_last_steps_ms(), commitMs: api.pow_last_commit_ms(), waitMs: api.pow_last_wait_ms(), hashedAside: api.pow_last_feed(2), groups: api.pow_last_feed(0), memoryMb: api.pow_memory_mb() });
+        post("round", { round: fillChallenge.round, kind: "заполнение", pass: fillChallenge.pass, steps: fillChallenge.steps, deadline: fillChallenge.deadline, computeMs, stepsMs: api.pow_last_steps_ms(), commitMs: api.pow_last_commit_ms(), waitMs: api.pow_last_wait_ms(), hashedAside: api.pow_last_feed(2), groups: api.pow_last_feed(0), memoryMb: api.pow_memory_mb() });
       } else if (out[0] === 2) {
         post("answer", { computeMs: ms, bytes: out.length });
       } else if (out[0] === 4) {
@@ -169,7 +171,10 @@ async function run(url, module, useHasher) {
       lastCommit = null;
     }
     const challenge = nextChallenge(data);
-    if (challenge) fillChallenge = challenge;
+    if (challenge) {
+      if (challenge.start === 0) fillPass += 1;
+      fillChallenge = { ...challenge, pass: fillPass };
+    }
     if (data[0] === 6) {
       const status = holdStatus(data);
       window = status.window;
