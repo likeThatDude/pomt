@@ -1,8 +1,8 @@
 use crate::merkle::{Hash, WindowProof};
 use crate::protocol::{Answer, Checks, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide};
-use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, RoundNumber, Seed, SessionId, StepKind};
+use crate::{BLOCK_BYTES, Block, MAX_SESSION_READS, ReadRange, RoundNumber, Seed, SessionId, StepKind};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 const LEGACY_VERSION: u32 = 1;
 const MAX_CHECKS: usize = 256;
@@ -136,10 +136,14 @@ fn write_plan(w: &mut Writer, plan: &RoundPlan) {
             w.u32(reads);
             w.u64(start);
         }
-        StepKind::Sweep { refs, start } => {
+        StepKind::Sweep { refs, start, read_range } => {
             w.u8(1);
             w.u32(refs);
             w.u64(start);
+            w.u8(match read_range {
+                ReadRange::EarlierNodes => 0,
+                ReadRange::AllNodes => 1,
+            });
         }
     }
     w.u32(plan.steps);
@@ -151,7 +155,15 @@ fn read_plan(r: &mut Reader) -> WireResult<RoundPlan> {
     let start = r.u64()?;
     let kind = match tag {
         0 => StepKind::Session { reads: count, start },
-        1 => StepKind::Sweep { refs: count, start },
+        1 => StepKind::Sweep {
+            refs: count,
+            start,
+            read_range: match r.u8()? {
+                0 => ReadRange::EarlierNodes,
+                1 => ReadRange::AllNodes,
+                _ => return Err("unknown read range".to_string()),
+            },
+        },
         _ => return Err("unknown step kind".to_string()),
     };
     Ok(RoundPlan { kind, steps: r.u32()? })

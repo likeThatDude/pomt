@@ -10,7 +10,7 @@ use crate::merkle::{
     build_empty_arena_tree, collect_multiproof, collect_window_proof, hash_leaf, leaf_blocks,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS};
+use crate::{MAX_SESSION_READS, MAX_SWEEP_REFS, ReadRange};
 use crate::{Arena, Block, NODE_LINES, Node, STATE_BYTES, State, StepKind, RoundKeys, RoundNumber, SessionId, SessionLabels, read_session_labels, plan_step_core, round_keys, round_start_state};
 
 const ARENA_TREE_BASE: usize = 4;
@@ -538,14 +538,14 @@ impl ServerSession {
         let chunk = self.sweep.chunk_steps as u64;
         let nodes = self.block_count / NODE_LINES as u64;
         let chunks_per_pass = nodes.div_ceil(chunk);
-        let sweep_round = |start: u64, refs: u32| RoundPlan {
-            kind: StepKind::Sweep { refs, start },
+        let sweep_round = |start: u64, refs: u32, read_range: ReadRange| RoundPlan {
+            kind: StepKind::Sweep { refs, start, read_range },
             steps: chunk.min(nodes - start) as u32,
         };
         if round < chunks_per_pass {
-            sweep_round(round * chunk, self.sweep.first_refs)
+            sweep_round(round * chunk, self.sweep.first_refs, ReadRange::EarlierNodes)
         } else if round < 2 * chunks_per_pass {
-            sweep_round((round - chunks_per_pass) * chunk, self.sweep.second_refs)
+            sweep_round((round - chunks_per_pass) * chunk, self.sweep.second_refs, ReadRange::AllNodes)
         } else {
             let session_round = round - 2 * chunks_per_pass;
             RoundPlan {

@@ -356,9 +356,15 @@ fn sweep_read_count(refs: u32) -> u32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadRange {
+    EarlierNodes,
+    AllNodes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Session { reads: u32, start: u64 },
-    Sweep { refs: u32, start: u64 },
+    Sweep { refs: u32, start: u64, read_range: ReadRange },
 }
 
 impl StepKind {
@@ -383,8 +389,8 @@ impl StepKind {
     pub fn reads_at(&self, step: u32) -> u32 {
         match *self {
             StepKind::Session { reads, .. } => reads,
-            StepKind::Sweep { refs, start } => {
-                if start + step as u64 == 0 {
+            StepKind::Sweep { refs, start, read_range } => {
+                if read_range == ReadRange::EarlierNodes && start + step as u64 == 0 {
                     0
                 } else {
                     sweep_read_count(refs)
@@ -543,6 +549,7 @@ fn pomt_mix_pair(a: &mut [u64; 8], b: &mut [u64; 8]) {
 pub fn node_step_core<'a>(
     state: &mut State,
     index: u64,
+    read_nodes: u64,
     refs: u32,
     keys: RoundKeys,
     labels: &SessionLabels,
@@ -553,12 +560,12 @@ pub fn node_step_core<'a>(
     let mut digest = load_state(state);
     pomt_mix(&mut digest);
     let mut sums = [[0u64; 8]; NODE_LINES];
-    if index > 0 && refs > 0 {
+    if read_nodes > 0 && refs > 0 {
         let count = sweep_read_count(refs) as usize;
         let zero: &[Block] = &[[0u8; BLOCK_BYTES]; NODE_LINES];
         let mut nodes: [&[Block]; MAX_SWEEP_REFS as usize] = [zero; MAX_SWEEP_REFS as usize];
         for k in 0..count {
-            let node = read_node(reduce_to_range(digest[k], index))?;
+            let node = read_node(reduce_to_range(digest[k], read_nodes))?;
             if node.len() != NODE_LINES {
                 return None;
             }
@@ -638,11 +645,17 @@ pub fn plan_step_core<'a>(
             written.new[0] = new;
             Some(written)
         }
-        StepKind::Sweep { refs, start } => {
+        StepKind::Sweep { refs, start, read_range } => {
             let lines = NODE_LINES as u64;
+            let index = start + step as u64;
+            let read_nodes = match read_range {
+                ReadRange::EarlierNodes => index,
+                ReadRange::AllNodes => block_count / lines,
+            };
             let (index, old, new) = node_step_core(
                 state,
-                start + step as u64,
+                index,
+                read_nodes,
                 refs,
                 keys,
                 labels,
@@ -840,6 +853,7 @@ mod tests {
         let (_, _, new) = node_step_core(
             &mut s,
             index,
+            index,
             refs.len() as u32,
             [0x1234, 0x5678],
             labels,
@@ -860,15 +874,15 @@ mod tests {
         for index in [1u64, 2, 3, 1000, 1 << 20] {
             let mut s = random_state(&mut counter);
             let mut seen = Vec::new();
-            node_step_core(&mut s, index, 8, [9, 10], &TEST_LABELS, |a| { seen.push(a); Some(&refs[seen.len() - 1][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
+            node_step_core(&mut s, index, index, 8, [9, 10], &TEST_LABELS, |a| { seen.push(a); Some(&refs[seen.len() - 1][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
             assert_eq!(seen.len(), 8);
             assert!(seen.iter().all(|&a| a < index), "index {index}: {seen:?}");
         }
         let mut s = random_state(&mut counter);
-        assert!(node_step_core(&mut s, 5, 8, [9, 10], &TEST_LABELS, |_| Some(&refs[0][..3]), |_| Some([[0u8; 64]; 4])).is_none());
+        assert!(node_step_core(&mut s, 5, 5, 8, [9, 10], &TEST_LABELS, |_| Some(&refs[0][..3]), |_| Some([[0u8; 64]; 4])).is_none());
         let mut s = random_state(&mut counter);
         let mut reads = 0;
-        node_step_core(&mut s, 0, 8, [9, 10], &TEST_LABELS, |_| { reads += 1; Some(&refs[0][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
+        node_step_core(&mut s, 0, 0, 8, [9, 10], &TEST_LABELS, |_| { reads += 1; Some(&refs[0][..]) }, |_| Some([[0u8; 64]; 4])).unwrap();
         assert_eq!(reads, 0);
     }
 
@@ -963,26 +977,96 @@ mod tests {
     }
 
     #[test]
-    fn node_refs_are_uniform_over_all_earlier_nodes() -> () {
+    fn first_pass_reads_with_round_keys_are_uniform_over_earlier_nodes() -> () {
         let mut counter = 3u64;
-        let index = 1u64 << 20;
-        let refs = [[[0u8; 64]; 4]; 8];
+        let nodes = 1u64 << 20;
+        let index = 1u64 << 12;
+        let kind = StepKind::Sweep { refs: 8, start: index, read_range: ReadRange::EarlierNodes };
+        let node = [[0u8; BLOCK_BYTES]; NODE_LINES];
+        let start = random_state(&mut counter);
         let mut bins = vec![0u64; 64];
-        let mut near = 0u64;
         let mut total = 0u64;
         for _ in 0..20_000 {
-            let mut s = random_state(&mut counter);
-            node_step_core(&mut s, index, 8, [0, 0], &TEST_LABELS, |a| {
-                bins[(a * 64 / index) as usize] += 1;
-                near += (a + 4096 >= index) as u64;
+            let keys = round_keys(&random_state(&mut counter));
+            let mut state = start;
+            plan_step_core(&kind, 0, &mut state, nodes * NODE_LINES as u64, keys, &TEST_LABELS, |a, _| {
+                let read = a / NODE_LINES as u64;
+                assert!(read < index, "node {read}");
+                bins[(read * 64 / index) as usize] += 1;
                 total += 1;
-                Some(&refs[0][..])
-            }, |_| Some([[0u8; 64]; 4])).unwrap();
+                Some(&node[..])
+            }, |_, _| Some(node)).unwrap();
         }
+        assert_eq!(total, 160_000);
         let expected = total as f64 / 64.0;
         let chi: f64 = bins.iter().map(|&n| (n as f64 - expected).powi(2) / expected).sum();
         assert!(chi < 150.0, "chi squared {chi}");
-        assert!(near * 50 < total, "near {near} of {total}");
+    }
+
+    fn read_sweep_nodes(kind: StepKind, block_count: u64, counter: &mut u64) -> Vec<u64> {
+        let node = [[0u8; BLOCK_BYTES]; NODE_LINES];
+        let mut state = random_state(counter);
+        let mut nodes = Vec::new();
+        plan_step_core(&kind, 0, &mut state, block_count, [0, 0], &TEST_LABELS, |a, len| {
+            assert_eq!((a % NODE_LINES as u64, len), (0, NODE_LINES));
+            nodes.push(a / NODE_LINES as u64);
+            Some(&node[..])
+        }, |_, _| Some(node)).unwrap();
+        nodes
+    }
+
+    #[test]
+    fn second_pass_reads_are_uniform_over_the_whole_arena() -> () {
+        let mut counter = 11u64;
+        let nodes = 1u64 << 20;
+        let index = nodes / 4;
+        let kind = StepKind::Sweep { refs: 8, start: index, read_range: ReadRange::AllNodes };
+        let mut bins = vec![0u64; 64];
+        let mut at_or_after_index = 0u64;
+        let mut total = 0u64;
+        for _ in 0..20_000 {
+            for a in read_sweep_nodes(kind, nodes * NODE_LINES as u64, &mut counter) {
+                assert!(a < nodes, "node {a}");
+                bins[(a * 64 / nodes) as usize] += 1;
+                at_or_after_index += (a >= index) as u64;
+                total += 1;
+            }
+        }
+        assert_eq!(total, 160_000);
+        let expected = total as f64 / 64.0;
+        let chi: f64 = bins.iter().map(|&n| (n as f64 - expected).powi(2) / expected).sum();
+        assert!(chi < 150.0, "chi squared {chi}");
+        let share = at_or_after_index as f64 / total as f64;
+        assert!((0.74..0.76).contains(&share), "share at or after the written node {share}");
+    }
+
+    #[test]
+    fn first_pass_reads_stay_below_the_written_node() -> () {
+        let mut counter = 13u64;
+        let nodes = 1u64 << 20;
+        let index = nodes / 4;
+        let kind = StepKind::Sweep { refs: 8, start: index, read_range: ReadRange::EarlierNodes };
+        for _ in 0..2_000 {
+            let read = read_sweep_nodes(kind, nodes * NODE_LINES as u64, &mut counter);
+            assert_eq!(read.len(), 8);
+            assert!(read.iter().all(|&a| a < index), "{read:?}");
+        }
+    }
+
+    #[test]
+    fn second_pass_reads_at_the_first_node_and_first_pass_does_not() -> () {
+        let mut counter = 19u64;
+        let nodes = 1u64 << 10;
+        let cases = [(ReadRange::AllNodes, 8u32, 8usize), (ReadRange::AllNodes, 4, 4), (ReadRange::EarlierNodes, 8, 0)];
+        for (read_range, refs, expected) in cases {
+            let kind = StepKind::Sweep { refs, start: 0, read_range };
+            assert_eq!(kind.reads_at(0) as usize, expected, "{read_range:?} refs {refs}");
+            for _ in 0..100 {
+                let read = read_sweep_nodes(kind, nodes * NODE_LINES as u64, &mut counter);
+                assert_eq!(read.len(), expected, "{read_range:?} refs {refs}");
+                assert!(read.iter().all(|&a| a < nodes), "{read:?}");
+            }
+        }
     }
 
     #[test]
@@ -1096,6 +1180,17 @@ mod tests {
     }
 
     #[test]
+    fn round_start_state_matches_the_independent_vector() -> () {
+        let previous: State = std::array::from_fn(|b| b as u8);
+        let number: RoundNumber = std::array::from_fn(|b| b as u8 + 100);
+        let hex: String = round_start_state(&previous, &number).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "e2aabaab101f90798b3434c76dcc869c811a6e9503bde7172f002c198736469a673715b0daf70fb5780155eea77f10f72a82b5120247b00a252d4eee31db4ba9"
+        );
+    }
+
+    #[test]
     fn changing_one_key_bit_changes_every_read_address() -> () {
         let node = [[0u8; BLOCK_BYTES]; NODE_LINES];
         let read_addresses = |seed_byte: u8, keys: RoundKeys| {
@@ -1105,7 +1200,7 @@ mod tests {
                 addresses.push(a);
                 Some(&node[..])
             };
-            node_step_core(&mut state, 1 << 20, 8, keys, &TEST_LABELS, read_node, |_| Some(node)).unwrap();
+            node_step_core(&mut state, 1 << 20, 1 << 20, 8, keys, &TEST_LABELS, read_node, |_| Some(node)).unwrap();
             addresses
         };
         for seed_byte in 1..9u8 {
@@ -1137,7 +1232,7 @@ mod tests {
             seen.push(a);
             read_nodes.get(seen.len() - 1).map(|node| &node[..])
         };
-        let (_, _, new) = node_step_core(&mut state, index, addresses.len().max(1) as u32, VECTOR_KEYS, &labels, read_node, |_| Some(old)).unwrap();
+        let (_, _, new) = node_step_core(&mut state, index, index, addresses.len().max(1) as u32, VECTOR_KEYS, &labels, read_node, |_| Some(old)).unwrap();
         assert_eq!(seen, addresses);
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(new.map(|line| hex(&line)), lines);

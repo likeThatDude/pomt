@@ -11,9 +11,10 @@ function challengeAt(bytes, offset) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const round = view.getUint32(offset, true);
   const start = Number(view.getBigUint64(offset + 73, true));
-  const steps = view.getUint32(offset + 81, true);
-  const deadline = view.getUint32(offset + 85, true);
-  return { round, kind: "заполнение", start, steps, deadline };
+  const pass = view.getUint8(offset + 81) + 1;
+  const steps = view.getUint32(offset + 82, true);
+  const deadline = view.getUint32(offset + 86, true);
+  return { round, kind: "заполнение", start, pass, steps, deadline };
 }
 
 function nextChallenge(bytes) {
@@ -88,7 +89,6 @@ async function run(url, module, useHasher) {
   const outbox = () => new Uint8Array(api.memory.buffer, api.pow_outbox_ptr(), api.pow_outbox_len()).slice();
   let lastCommit = null;
   let fillChallenge = null;
-  let fillPass = 0;
   let window = 0;
   const flush = (ms) => {
     while (api.pow_next_out() === 1) {
@@ -172,8 +172,8 @@ async function run(url, module, useHasher) {
     }
     const challenge = nextChallenge(data);
     if (challenge) {
-      if (challenge.start === 0) fillPass += 1;
-      fillChallenge = { ...challenge, pass: fillPass };
+      fillChallenge = challenge;
+      if (challenge.start === 0) post("pass", { pass: challenge.pass });
     }
     if (data[0] === 6) {
       const status = holdStatus(data);

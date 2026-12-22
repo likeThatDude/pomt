@@ -143,7 +143,7 @@
   <p class="title">Время каждого раунда и его срок, мс</p>
   <div class="legend"><span><span class="swatch" style="background:var(--series-1)"></span>заполнение, 1-й проход</span><span><span class="swatch" style="background:var(--series-1-second)"></span>заполнение, 2-й проход</span><span><span class="swatch" style="background:var(--series-2)"></span>удержание (мини-раунды)</span><span><span class="swatch" style="background:var(--network)"></span>сеть</span><span><span class="dash"></span>срок раунда заполнения или окно L метки удержания</span></div>
   <div class="chart-wrap" id="viz"><div id="chart"></div><div id="tip"></div></div>
-  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. 1-й проход записывает весь массив, 2-й переписывает его заново. <b>Удержание</b>: сервер каждые несколько десятков миллисекунд присылает новое число, устройство отвечает на него меткой, и ответить можно, только если весь массив лежит в памяти. Цветная часть столбика: сколько устройство считало раунд, серая сверху: сеть (у удержания: задержка метки на сервере за вычетом счёта). Пунктир: срок раунда заполнения или окно L для меток удержания. Вертикальные линии делят график на участки. В начале удержания окно широкое: сервер измеряет задержку сети, а потом подстраивает окно под неё, это отмечено надписью «алгоритм адаптировался». Метка позже окна не валит проверку, но это время не засчитывается, и удержание растягивается.</p>
+  <p class="explain"><b>Заполнение</b>: устройство кладёт в память массив из случайных данных сервера. 1-й проход записывает весь массив, 2-й переписывает его заново. <b>Удержание</b>: сервер каждые несколько десятков миллисекунд присылает новое число, устройство отвечает на него меткой, и ответить можно, только если весь массив лежит в памяти. Цветная часть столбика: сколько устройство считало раунд, серая сверху: сеть (у удержания: задержка метки на сервере за вычетом счёта). Пунктир: срок раунда заполнения или окно L для меток удержания. Вертикальные линии делят график на участки. В начале удержания окно широкое: сервер измеряет задержку сети по первым меткам, а потом один раз подстраивает окно под неё. Если окно изменилось, мини-раунд, с которого действует новое окно, отмечен надписью «алгоритм адаптировался». При медленной сети окно может остаться прежним, тогда этой надписи нет. Метка позже окна не валит проверку, но это время не засчитывается, и удержание растягивается.</p>
 </section>
 
 <section class="card">
@@ -160,6 +160,8 @@ function write(line) { lines.push(line); log.textContent = lines.join("\n"); }
 let reportSent = false;
 let selectedMb = "256";
 const roundsData = [];
+const holdWindows = [];
+function holdWindowAt(round) { return holdWindows.findLast(w => w.from <= round)?.window; }
 const SVG = "http://www.w3.org/2000/svg";
 for (const button of document.querySelectorAll("#sizes button")) {
   button.onclick = () => {
@@ -205,18 +207,15 @@ function niceCeiling(value) {
 }
 function chartSections() {
   const sections = [];
-  let holdWindow = null, adapted = false;
   roundsData.forEach((r, i) => {
     const previous = roundsData[i - 1];
     if (r.kind === "заполнение") {
       if (!previous || previous.pass !== r.pass) sections.push({ index: i, text: `заполнение, ${r.pass}-й проход` });
       return;
     }
-    if (holdWindow === null) {
-      holdWindow = r.deadline;
+    if (!previous || previous.kind === "заполнение") {
       sections.push({ index: i, text: `удержание: измеряем сеть, окно ${r.deadline} мс` });
-    } else if (!adapted && r.deadline !== holdWindow) {
-      adapted = true;
+    } else if (holdWindows.some((w, k) => k > 0 && w.from === r.round)) {
       sections.push({ index: i, text: `алгоритм адаптировался: окно ${r.deadline} мс` });
     }
   });
@@ -389,6 +388,7 @@ document.getElementById("start").onclick = () => {
   lines.length = 0;
   reportSent = false;
   roundsData.length = 0;
+  holdWindows.length = 0;
   resetPhaseStats();
   lastTraffic = { sent: 0, received: 0 };
   trafficSamples = [];
@@ -433,15 +433,15 @@ document.getElementById("start").onclick = () => {
     }
     if (m.type === "round") {
       const fill = m.kind === "заполнение";
+      const deadline = fill ? m.deadline : holdWindowAt(m.round) ?? m.deadline;
       if (!phaseMarks.fill) phaseMarks.fill = performance.now() - m.computeMs;
-      if (m.pass === 2 && !phaseMarks.secondPass) phaseMarks.secondPass = performance.now() - m.computeMs;
       if (!fill && !phaseMarks.session) phaseMarks.session = performance.now() - m.computeMs;
       if (fill) rounds += 1; else minis += 1;
       peakMb = Math.max(peakMb, m.memoryMb);
       if (fill) fillMs += m.computeMs; else sessionMs += m.computeMs;
-      worstRatio = Math.max(worstRatio, m.computeMs / m.deadline);
+      worstRatio = Math.max(worstRatio, m.computeMs / deadline);
       if (fill) write(`раунд ${m.round} ${m.kind}: ${m.steps} шагов, счёт ${m.computeMs.toFixed(0)} мс (шаги ${m.stepsMs.toFixed(0)} + ожидание ${m.waitMs.toFixed(0)} + хеши ${m.commitMs.toFixed(0)}, второй поток ${m.hashedAside} из ${m.groups} групп) из ${m.deadline} мс, память ${m.memoryMb} МБ, проход ${m.pass}`);
-      roundsData.push({ round: m.round, kind: m.kind, pass: m.pass, ms: m.computeMs, deadline: m.deadline });
+      roundsData.push({ round: m.round, kind: m.kind, pass: m.pass, ms: m.computeMs, deadline });
       const statKind = phaseKey(m.kind);
       phaseStats[statKind].rounds += 1;
       phaseStats[statKind].computeSum += m.computeMs;
@@ -450,8 +450,15 @@ document.getElementById("start").onclick = () => {
       queueChart();
       const elapsed = `${((performance.now() - started) / 1000).toFixed(0)} с, память ${m.memoryMb} МБ`;
       if (fill) setStatus("running", "…", `Заполнение массива, ${m.pass}-й проход: раунд ${m.round}`, `${elapsed}, последний раунд ${Math.round(m.computeMs)} мс из ${m.deadline}`);
-      else setStatus("running", "…", `Удержание памяти: мини-раунд ${m.round}`, `${elapsed}, последний мини-раунд ${Math.round(m.computeMs)} мс, окно ${m.deadline} мс`);
+      else setStatus("running", "…", `Удержание памяти: мини-раунд ${m.round}`, `${elapsed}, последний мини-раунд ${Math.round(m.computeMs)} мс, окно ${deadline} мс`);
+    } else if (m.type === "pass") {
+      if (m.pass === 2 && !phaseMarks.secondPass) phaseMarks.secondPass = performance.now();
     } else if (m.type === "hold") {
+      if (holdWindows.length === 0 || holdWindows[holdWindows.length - 1].window !== m.window) {
+        holdWindows.push({ from: holdWindows.length === 0 ? 0 : m.tags, window: m.window });
+        for (const r of roundsData) if (r.kind !== "заполнение") r.deadline = holdWindowAt(r.round);
+        queueChart();
+      }
       const st = phaseStats.hold;
       st.window = m.window;
       st.overdue = m.overdue;

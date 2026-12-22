@@ -10,7 +10,7 @@ use proto::protocol::{
     write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
-use proto::{Arena, Block, Node, RoundKeys, RoundNumber, SessionId, SessionLabels, State, StepKind, read_session_labels, fill_arena, plan_step_core, round_keys, round_start_state, state_after_node};
+use proto::{Arena, Block, Node, ReadRange, RoundKeys, RoundNumber, SessionId, SessionLabels, State, StepKind, read_session_labels, fill_arena, plan_step_core, round_keys, round_start_state, state_after_node};
 use proto::protocol::lines_to_node;
 
 const BLOCKS: u64 = 3000;
@@ -328,12 +328,13 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
     let seed: SessionId = std::array::from_fn(|k| k as u8);
     let mut client = Client::new(&seed, BLOCKS);
     let chunk = SWEEP.chunk_steps as u64;
-    let sweep_round = |start: u64, refs: u32| RoundPlan {
-        kind: StepKind::Sweep { refs, start },
+    let sweep_round = |start: u64, refs: u32, read_range: ReadRange| RoundPlan {
+        kind: StepKind::Sweep { refs, start, read_range },
         steps: chunk.min(BLOCKS / 4 - start) as u32,
     };
-    let mut plans: Vec<RoundPlan> = (0..(BLOCKS / 4).div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.first_refs)).collect();
-    plans.extend((0..(BLOCKS / 4).div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.second_refs)));
+    let mut plans: Vec<RoundPlan> =
+        (0..(BLOCKS / 4).div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.first_refs, ReadRange::EarlierNodes)).collect();
+    plans.extend((0..(BLOCKS / 4).div_ceil(chunk)).map(|c| sweep_round(c * chunk, SWEEP.second_refs, ReadRange::AllNodes)));
     plans.extend((0..4u64).map(|r| RoundPlan {
         kind: StepKind::Session {
             reads: READS,
@@ -347,7 +348,7 @@ fn honest_rounds_produce_the_reference_states_and_roots() -> () {
         let commitment = client.commit();
         transcript.update(&commitment.arena_root);
     }
-    assert_eq!(transcript.finalize().to_hex().as_str(), "4af0efab1b0dc4c17bef07694f6c1ff987b3907acf24325185e51899745d776b");
+    assert_eq!(transcript.finalize().to_hex().as_str(), "645de7b4583262be07c6a3c895b9be56fef1c8bfbf2875fcb036fdeffdc0ca80");
 }
 
 #[test]
@@ -372,17 +373,45 @@ fn server_schedules_fill_then_a_sliding_session_window() -> () {
         server.verify(&client.answer(&checks)).unwrap();
     }
     let expected = vec![
-        (StepKind::Sweep { refs: 8, start: 0 }, 256),
-        (StepKind::Sweep { refs: 8, start: 256 }, 256),
-        (StepKind::Sweep { refs: 8, start: 512 }, 238),
-        (StepKind::Sweep { refs: 4, start: 0 }, 256),
-        (StepKind::Sweep { refs: 4, start: 256 }, 256),
-        (StepKind::Sweep { refs: 4, start: 512 }, 238),
+        (StepKind::Sweep { refs: 8, start: 0, read_range: ReadRange::EarlierNodes }, 256),
+        (StepKind::Sweep { refs: 8, start: 256, read_range: ReadRange::EarlierNodes }, 256),
+        (StepKind::Sweep { refs: 8, start: 512, read_range: ReadRange::EarlierNodes }, 238),
+        (StepKind::Sweep { refs: 4, start: 0, read_range: ReadRange::AllNodes }, 256),
+        (StepKind::Sweep { refs: 4, start: 256, read_range: ReadRange::AllNodes }, 256),
+        (StepKind::Sweep { refs: 4, start: 512, read_range: ReadRange::AllNodes }, 238),
         (StepKind::Session { reads: READS, start: 0 }, STEPS),
         (StepKind::Session { reads: READS, start: 500 }, STEPS),
         (StepKind::Session { reads: READS, start: 1000 }, STEPS),
     ];
     assert_eq!(plans, expected);
+}
+
+fn second_pass_round_verdict(round: u32, client_range: ReadRange) -> Result<(), String> {
+    let (mut client, mut server) = start_session();
+    let first_pass_rounds = FILL_ROUNDS / 2;
+    for earlier in 0..first_pass_rounds + round {
+        let challenge = challenge_for(earlier);
+        assert_eq!(run_client_round(&mut client, &mut server, &challenge, &challenge), Ok(()), "round {earlier}");
+    }
+    let challenge = challenge_for(first_pass_rounds + round);
+    let plan = server.begin_round(&challenge)?;
+    let StepKind::Sweep { refs, start, .. } = plan.kind else {
+        panic!("round {round} of the second pass is not a sweep");
+    };
+    client.run_round(&RoundPlan { kind: StepKind::Sweep { refs, start, read_range: client_range }, ..plan }, &challenge);
+    let checks = server.accept_commitment(client.commit(), 16);
+    let answer = client.answer(&checks);
+    server.verify(&answer)
+}
+
+#[test]
+fn second_pass_round_computed_with_reads_of_earlier_nodes_only_is_rejected() -> () {
+    for round in 0..FILL_ROUNDS / 2 {
+        assert_eq!(second_pass_round_verdict(round, ReadRange::AllNodes), Ok(()), "round {round}");
+        let verdict = second_pass_round_verdict(round, ReadRange::EarlierNodes);
+        let expected = if round == 0 { "step 0: wrong number of reads" } else { "step 0: " };
+        assert!(verdict.as_ref().is_err_and(|e| e.starts_with(expected)), "round {round}: {verdict:?}");
+    }
 }
 
 #[test]

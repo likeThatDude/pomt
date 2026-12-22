@@ -9,7 +9,7 @@ use proto::merkle::{group_roots_from_bytes, Hash, LEAF_BLOCKS};
 use proto::pipeline::{PipelineConfig, PipelineServer};
 use proto::protocol::{Checks, Client, RoundPlan, SweepPlan};
 use proto::wire::{ClientMessage, PROTOCOL_VERSION, ServerMessage, decode_client, decode_server, encode_client, encode_server};
-use proto::{Seed, StepKind};
+use proto::{ReadRange, Seed, StepKind};
 
 type Chunk = (u32, u64, u32, Vec<u8>);
 
@@ -119,7 +119,10 @@ fn plans(block_count: u64) -> Vec<RoundPlan> {
     let nodes = block_count / 4;
     let chunk = nodes / 4;
     let mut plans: Vec<RoundPlan> = (0..8)
-        .map(|r| RoundPlan { kind: StepKind::Sweep { refs: if r < 4 { 8 } else { 4 }, start: (r % 4) * chunk }, steps: chunk as u32 })
+        .map(|r| {
+            let (refs, read_range) = if r < 4 { (8, ReadRange::EarlierNodes) } else { (4, ReadRange::AllNodes) };
+            RoundPlan { kind: StepKind::Sweep { refs, start: (r % 4) * chunk, read_range }, steps: chunk as u32 }
+        })
         .collect();
     plans.push(RoundPlan { kind: StepKind::Session { reads: 8, start: block_count - 100 }, steps: 3000 });
     plans.push(RoundPlan { kind: StepKind::Session { reads: 8, start: 36 }, steps: block_count as u32 - 36 });

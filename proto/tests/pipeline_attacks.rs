@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex};
 
 use proto::{Seed, SessionId};
 use proto::driver::{ClientDriver, DriverOutcome};
@@ -300,6 +301,47 @@ fn pipelined_commitments_match_the_sequential_reference() {
         let c = reference.commit();
         assert_eq!(c.arena_root, *commit, "round {k}");
         let _ = reference.answer(&Checks { steps: vec![0] });
+    }
+}
+
+#[test]
+fn every_round_number_is_two_consecutive_fresh_generator_outputs() {
+    let outputs: Arc<Mutex<Vec<Seed>>> = Arc::default();
+    let log = outputs.clone();
+    let mut counter = 0u64;
+    let fresh = Box::new(move || {
+        counter += 1;
+        let mut out = [0u8; 32];
+        out[..8].copy_from_slice(&counter.to_le_bytes());
+        log.lock().unwrap().push(out);
+        out
+    });
+    let mut server = PipelineServer::new(config(20.0, None), fresh).unwrap();
+    let mut client = PipelineClient::new(&server);
+    let mut now = 0.0;
+    let mut issued: Vec<NextRound> = Vec::new();
+    let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
+    while let Some(message) = inbox.pop_front() {
+        match &message {
+            ToClient::Start(n) | ToClient::ChecksAndNext { next: Some(n), .. } => issued.push(*n),
+            ToClient::Mini { .. } => break,
+            _ => {}
+        }
+        for reply in client.on_message(&message) {
+            now += 1.0;
+            inbox.extend(server.handle(reply, now));
+        }
+    }
+    assert_eq!(issued.len(), FILL_ROUNDS as usize, "{:?}", server.outcome());
+    let outputs = outputs.lock().unwrap();
+    let mut halves = HashSet::new();
+    for n in &issued {
+        let (first, second) = n.challenge.split_at(32);
+        let at = outputs.iter().position(|o| o[..] == *first).unwrap_or_else(|| panic!("round {}: first half not generated", n.round));
+        assert_eq!(outputs.get(at + 1).map(|o| &o[..]), Some(second), "round {}", n.round);
+        assert_ne!(first, second, "round {}", n.round);
+        assert!(halves.insert(first.to_vec()), "round {}: first half repeated", n.round);
+        assert!(halves.insert(second.to_vec()), "round {}: second half repeated", n.round);
     }
 }
 
