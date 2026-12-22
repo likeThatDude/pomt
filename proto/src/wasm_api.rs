@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::driver::{ClientDriver, DriverOutcome};
-use crate::{Mix, WriteMix, fill_arena, run_steps_with_write, sweep_line_step_core};
+use crate::{Arena, NODE_LINES, ReadRange, StepKind, read_session_labels, run_plan_steps};
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
@@ -194,53 +194,38 @@ pub extern "C" fn pow_continue() -> i32 {
     deliver(outcome, &mut guard)
 }
 
-static BENCH_ARENA: Mutex<Option<crate::Arena>> = Mutex::new(None);
+static BENCH_ARENA: Mutex<Option<Arena>> = Mutex::new(None);
 static BENCH_STATE: Mutex<[u8; 64]> = Mutex::new([5u8; 64]);
+const BENCH_KEYS: crate::RoundKeys = [0x1234, 0x5678];
 
-fn mix_from_code(code: u32) -> (Mix, WriteMix) {
-    match code {
-        0 => (Mix::ChaseOnly, WriteMix::Light),
-        1 => (Mix::Light, WriteMix::Light),
-        2 => (Mix::Light, WriteMix::Blake3),
-        _ => (Mix::Blake3, WriteMix::Blake3),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn pow_fill(log_blocks: u32) -> u32 {
-    let arena = fill_arena(&[42u8; 32], log_blocks);
-    let first = arena.block(0)[0] as u32;
-    *BENCH_ARENA.lock().unwrap() = Some(arena);
-    first
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn pow_run(steps: u32, reads: u32, mode: u32) -> u32 {
-    let (mix, write_mix) = mix_from_code(mode);
+fn run_bench_steps(kind: StepKind, steps: u32) -> u32 {
     let mut guard = BENCH_ARENA.lock().unwrap();
     let arena = guard.as_mut().unwrap();
     let mut state = BENCH_STATE.lock().unwrap();
-    *state = run_steps_with_write(arena, *state, steps as u64, reads, mix, write_mix);
+    let labels = read_session_labels(&[7u8; 64]);
+    run_plan_steps(arena, &kind, steps, &mut state, BENCH_KEYS, &labels);
     state[0] as u32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pow_free() {
+pub extern "C" fn pow_bench_arena(log_blocks: u32) {
     *BENCH_ARENA.lock().unwrap() = None;
+    *BENCH_ARENA.lock().unwrap() = Some(Arena::zeroed(1 << log_blocks));
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pow_sweep_bench(steps: u32, refs: u32, read_span: u32) -> u32 {
-    let mut guard = BENCH_ARENA.lock().unwrap();
-    let arena = guard.as_mut().unwrap();
-    let mut state = BENCH_STATE.lock().unwrap();
-    let block_count = arena.block_count();
-    let first = block_count / 2;
-    let span = if read_span == 0 { block_count } else { read_span as u64 };
-    for step in 0..steps as u64 {
-        let index = first + step % (block_count - first);
-        let (written, _, new) = sweep_line_step_core(&mut state, index, refs, [0, 0], |a| Some(arena.block(a % span)), |w| Some(*arena.block(w))).unwrap();
-        arena.set_block(written, new);
-    }
-    state[0] as u32
+pub extern "C" fn pow_bench_fill_pass(refs: u32, whole_arena: u32) -> u32 {
+    let nodes = BENCH_ARENA.lock().unwrap().as_ref().unwrap().block_count() / NODE_LINES as u64;
+    let read_range = if whole_arena != 0 { ReadRange::AllNodes } else { ReadRange::EarlierNodes };
+    run_bench_steps(StepKind::Sweep { refs, start: 0, read_range }, nodes as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_bench_hold_steps(steps: u32, reads: u32) -> u32 {
+    run_bench_steps(StepKind::Session { reads, start: 0 }, steps)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pow_bench_free() {
+    *BENCH_ARENA.lock().unwrap() = None;
 }

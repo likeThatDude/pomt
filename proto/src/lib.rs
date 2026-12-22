@@ -6,13 +6,6 @@ pub const STATE_BYTES: usize = 64;
 pub type State = [u8; STATE_BYTES];
 pub type Seed = [u8; 32];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mix {
-    Blake3,
-    Light,
-    ChaseOnly,
-}
-
 #[derive(Clone, Copy)]
 #[repr(C, align(256))]
 struct AlignedNode([Block; 4]);
@@ -30,10 +23,6 @@ impl Arena {
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
-    }
-
-    pub fn block(&self, index: u64) -> &Block {
-        &self.blocks()[index as usize]
     }
 
     pub fn bytes(&self) -> usize {
@@ -66,35 +55,6 @@ impl Arena {
     }
 }
 
-pub fn absorb_challenge(state: &State, challenge: &Seed) -> State {
-    let mut hasher = blake3::Hasher::new_keyed(challenge);
-    hasher.update(b"pomt absorb");
-    hasher.update(state);
-    let mut out = [0u8; STATE_BYTES];
-    hasher.finalize_xof().fill(&mut out);
-    out
-}
-
-fn state_key(state: &State) -> Seed {
-    *blake3::hash(state).as_bytes()
-}
-
-pub fn run_round(arena: &mut Arena, state: &State, challenge: &Seed, steps: u64, reads: u32) -> State {
-    let start = absorb_challenge(state, challenge);
-    let end = run_steps_with_write(arena, start, steps, reads, Mix::Light, WriteMix::Light);
-    absorb_challenge(&end, &[0u8; 32])
-}
-
-fn hash_to_block(key: &Seed, parts: &[&[u8]]) -> Block {
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    for part in parts {
-        hasher.update(part);
-    }
-    let mut out = [0u8; BLOCK_BYTES];
-    hasher.finalize_xof().fill(&mut out);
-    out
-}
-
 impl Arena {
     pub fn zeroed(block_count: u64) -> Arena {
         Arena {
@@ -104,31 +64,9 @@ impl Arena {
     }
 }
 
-pub fn fill_reference(index: u64, before_previous: &Block) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&before_previous[..8]);
-    u64::from_le_bytes(bytes) % (index - 1)
-}
-
-pub fn fill_block(seed: &Seed, index: u64, previous: &Block, reference: &Block) -> Block {
-    hash_to_block(seed, &[&index.to_le_bytes(), previous, reference])
-}
-
-pub fn fill_first_block(seed: &Seed) -> Block {
-    hash_to_block(seed, &[&0u64.to_le_bytes()])
-}
-
-pub fn fill_arena(seed: &Seed, log_blocks: u32) -> Arena {
-    let count = 1usize << log_blocks;
-    let mut arena = Arena::zeroed(count as u64);
-    let blocks = arena.blocks_mut();
-    blocks[0] = fill_first_block(seed);
-    let first = blocks[0];
-    blocks[1] = fill_block(seed, 1, &first, &first);
-    for i in 2..count {
-        let reference = fill_reference(i as u64, &blocks[i - 2]) as usize;
-        blocks[i] = fill_block(seed, i as u64, &blocks[i - 1], &blocks[reference]);
-    }
+pub fn generate_random_arena(seed: &Seed, log_blocks: u32) -> Arena {
+    let mut arena = Arena::zeroed(1 << log_blocks);
+    blake3::Hasher::new_keyed(seed).finalize_xof().fill(arena.as_bytes_mut());
     arena
 }
 
@@ -139,13 +77,6 @@ fn reduce_to_range(value: u64, range: u64) -> u64 {
     } else {
         ((value as u128 * range as u128) >> 64) as u64
     }
-}
-
-#[inline(always)]
-fn address_from(state: &State, word: usize, block_count: u64) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&state[word * 8..word * 8 + 8]);
-    reduce_to_range(u64::from_le_bytes(bytes), block_count)
 }
 
 #[inline(always)]
@@ -193,16 +124,6 @@ fn store_state(state: &mut State, s: &[u64; 8]) {
     }
 }
 
-#[inline(always)]
-fn mix_light(state: &mut State, block: &Block) {
-    let mut s = load_state(state);
-    for (k, word) in s.iter_mut().enumerate() {
-        *word ^= read_word(block, k);
-    }
-    pomt_mix(&mut s);
-    store_state(state, &s);
-}
-
 pub type SessionId = [u8; 64];
 pub type RoundNumber = [u8; 64];
 pub type RoundKeys = [u64; 2];
@@ -227,35 +148,6 @@ fn apply_round_keys(state: &mut State, keys: RoundKeys) {
     let second = read_word(state, 1) ^ keys[1];
     state[..8].copy_from_slice(&first.to_le_bytes());
     state[8..16].copy_from_slice(&second.to_le_bytes());
-}
-
-#[inline(always)]
-fn mix_read(state: &mut State, block: &Block, mix: Mix) {
-    match mix {
-        Mix::Blake3 => {
-            let key = state_key(state);
-            let mut out = [0u8; STATE_BYTES];
-            let mut hasher = blake3::Hasher::new_keyed(&key);
-            hasher.update(block);
-            hasher.finalize_xof().fill(&mut out);
-            *state = out;
-        }
-        Mix::Light => mix_light(state, block),
-        Mix::ChaseOnly => {
-            let mut a = [0u8; 8];
-            let mut b = [0u8; 8];
-            a.copy_from_slice(&state[..8]);
-            b.copy_from_slice(&block[..8]);
-            let mixed = (u64::from_le_bytes(a) ^ u64::from_le_bytes(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            state[..8].copy_from_slice(&(mixed ^ (mixed >> 29)).to_le_bytes());
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteMix {
-    Blake3,
-    Light,
 }
 
 const WRITE_TWEAK: u64 = 0x5752_4954_455f_5631;
@@ -285,23 +177,6 @@ fn write_light(state: &mut State, old: &Block) -> Block {
     store_state(&mut new, &next);
     *state = state_after_write(&new);
     new
-}
-
-#[inline(always)]
-fn write_block(state: &mut State, old: &Block, read_mix: Mix, write_mix: WriteMix) -> Block {
-    if read_mix == Mix::ChaseOnly {
-        let mut new = *old;
-        new[..32].copy_from_slice(&state[..32]);
-        return new;
-    }
-    match write_mix {
-        WriteMix::Blake3 => {
-            let new = hash_to_block(&state_key(state), &[old]);
-            mix_light(state, &new);
-            new
-        }
-        WriteMix::Light => write_light(state, old),
-    }
 }
 
 #[inline(always)]
@@ -422,46 +297,6 @@ impl Written {
     pub fn new_lines(&self) -> &[Block] {
         &self.new[..self.len]
     }
-}
-
-pub fn sweep_line_step_core<'a>(
-    state: &mut State,
-    index: u64,
-    refs: u32,
-    keys: RoundKeys,
-    mut read_value: impl FnMut(u64) -> Option<&'a Block>,
-    mut old_value: impl FnMut(u64) -> Option<Block>,
-) -> Option<(u64, Block, Block)> {
-    apply_round_keys(state, keys);
-    if index > 0 && refs > 0 {
-        let words = load_state(state);
-        let count = sweep_read_count(refs) as usize;
-        let mut blocks: [&Block; MAX_SWEEP_REFS as usize] = [&[0u8; BLOCK_BYTES]; MAX_SWEEP_REFS as usize];
-        for k in 0..count {
-            blocks[k] = read_value(reduce_to_range(words[k], index))?;
-        }
-        let mut touched = 0u64;
-        for block in blocks.iter().take(count) {
-            touched ^= read_word(*block, 0);
-        }
-        std::hint::black_box(touched);
-        let mut sum = [0u64; 8];
-        for (k, block) in blocks.iter().take(count).enumerate() {
-            let turn = (7 * k as u32 + 1) % 64;
-            for (w, acc) in sum.iter_mut().enumerate() {
-                *acc = acc.wrapping_add(read_word(*block, w).rotate_left(turn));
-            }
-        }
-        let mut s = words;
-        for k in 0..8 {
-            s[k] ^= sum[k];
-        }
-        pomt_mix(&mut s);
-        store_state(state, &s);
-    }
-    let old = old_value(index)?;
-    let new = write_light(state, &old);
-    Some((index, old, new))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -667,46 +502,23 @@ pub fn plan_step_core<'a>(
     }
 }
 
-pub fn run_steps(arena: &mut Arena, start: State, steps: u64, reads: u32, mix: Mix) -> State {
-    run_steps_with_write(arena, start, steps, reads, mix, WriteMix::Blake3)
-}
-
-pub fn run_steps_with_write(
-    arena: &mut Arena,
-    start: State,
-    steps: u64,
-    reads: u32,
-    mix: Mix,
-    write_mix: WriteMix,
-) -> State {
-    let block_count = arena.count;
-    let mut state = start;
-    for _ in 0..steps {
-        for _ in 0..reads {
-            let addr = address_from(&state, 0, block_count);
-            let block = arena.blocks()[addr as usize];
-            mix_read(&mut state, &block, mix);
-        }
-        let w = address_from(&state, 1, block_count) as usize;
-        let old = arena.blocks()[w];
-        arena.blocks_mut()[w] = write_block(&mut state, &old, mix, write_mix);
-    }
-    state
-}
-
-pub fn run_steps_interleaved(arenas: &mut [Arena], states: &mut [State], steps: u64, reads: u32) {
-    for _ in 0..steps {
-        for _ in 0..reads {
-            for (arena, state) in arenas.iter().zip(states.iter_mut()) {
-                let addr = address_from(state, 0, arena.count);
-                let block = arena.blocks()[addr as usize];
-                mix_light(state, &block);
-            }
-        }
-        for (arena, state) in arenas.iter_mut().zip(states.iter_mut()) {
-            let w = address_from(state, 1, arena.count) as usize;
-            let old = arena.blocks()[w];
-            arena.blocks_mut()[w] = write_light(state, &old);
+pub fn run_plan_steps(arena: &mut Arena, kind: &StepKind, steps: u32, state: &mut State, keys: RoundKeys, labels: &SessionLabels) {
+    let block_count = arena.block_count();
+    for step in 0..steps {
+        let blocks = arena.blocks();
+        let written = plan_step_core(
+            kind,
+            step,
+            state,
+            block_count,
+            keys,
+            labels,
+            |a, len| Some(&blocks[a as usize..a as usize + len]),
+            |w, len| Some(protocol::lines_to_node(&blocks[w as usize..w as usize + len])),
+        )
+        .unwrap();
+        for (k, line) in written.new_lines().iter().enumerate() {
+            arena.set_block(written.addr + k as u64, *line);
         }
     }
 }
@@ -731,6 +543,25 @@ pub mod wasm_api;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{Client, RoundPlan};
+
+    fn absorb_challenge(state: &State, challenge: &Seed) -> State {
+        let mut hasher = blake3::Hasher::new_keyed(challenge);
+        hasher.update(b"pomt absorb");
+        hasher.update(state);
+        let mut out = [0u8; STATE_BYTES];
+        hasher.finalize_xof().fill(&mut out);
+        out
+    }
+
+    fn mix_light(state: &mut State, block: &Block) {
+        let mut s = load_state(state);
+        for (k, word) in s.iter_mut().enumerate() {
+            *word ^= read_word(block, k);
+        }
+        pomt_mix(&mut s);
+        store_state(state, &s);
+    }
 
     fn inverse_quarter_round(s: &mut [u64; 8], a: usize, b: usize, c: usize, d: usize) {
         s[b] = s[b].rotate_right(63) ^ s[c];
@@ -782,7 +613,7 @@ mod tests {
     }
 
     fn written_block_and_old(seed_byte: u8) -> (Block, Block) {
-        let arena = fill_arena(&[seed_byte; 32], 10);
+        let arena = generate_random_arena(&[seed_byte; 32], 10);
         let mut state = absorb_challenge(&[0u8; STATE_BYTES], &[seed_byte; 32]);
         let (_, old, new) = step_core(
             &mut state,
@@ -1153,6 +984,31 @@ mod tests {
                 assert_ne!(guess, old[l], "line {l}");
             }
         }
+    }
+
+    #[test]
+    fn plan_steps_match_the_fill_and_hold_rounds_of_the_client() -> () {
+        let seed: SessionId = std::array::from_fn(|k| k as u8 + 3);
+        let block_count = 4096u64;
+        let nodes = (block_count / NODE_LINES as u64) as u32;
+        let plans = [
+            RoundPlan { kind: StepKind::Sweep { refs: 8, start: 0, read_range: ReadRange::EarlierNodes }, steps: nodes },
+            RoundPlan { kind: StepKind::Sweep { refs: 4, start: 0, read_range: ReadRange::AllNodes }, steps: nodes },
+            RoundPlan { kind: StepKind::Session { reads: 8, start: 100 }, steps: 2000 },
+        ];
+        let mut client = Client::new(&seed, block_count);
+        let mut arena = Arena::zeroed(block_count);
+        let mut state = seed;
+        let labels = read_session_labels(&seed);
+        for (round, plan) in plans.iter().enumerate() {
+            let number: RoundNumber = [round as u8 + 1; 64];
+            client.run_round(plan, &number);
+            state = round_start_state(&state, &number);
+            run_plan_steps(&mut arena, &plan.kind, plan.steps, &mut state, round_keys(&number), &labels);
+        }
+        let (client_arena, _, client_state) = client.into_parts();
+        assert!(arena.as_bytes() == client_arena.as_bytes());
+        assert_eq!(state, client_state);
     }
 
     const VECTOR_KEYS: RoundKeys = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];

@@ -7,7 +7,7 @@ use proto::hold_server::{HoldConfig, HoldServer};
 use proto::merkle::{Hash, HashTree, LEAF_BLOCKS, collect_multiproof, collect_window_proof, combine_level, hash_leaf};
 use proto::pipeline::ToClient;
 use proto::protocol::{Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, write_window, written_before};
-use proto::{Block, Seed, SessionId, SessionLabels, State, read_session_labels, fill_arena, plan_step_core, state_after_write};
+use proto::{Block, Seed, SessionId, SessionLabels, State, read_session_labels, generate_random_arena, plan_step_core, state_after_write};
 use proto::protocol::lines_to_node;
 use proto::wire::{ClientMessage, decode_client, encode_client};
 
@@ -238,7 +238,7 @@ struct Run {
 }
 
 fn start(mode: Reads, cfg: HoldConfig) -> (Run, HoldClient) {
-    let arena = fill_arena(&[7u8; 32], LOG_BLOCKS);
+    let arena = generate_random_arena(&[7u8; 32], LOG_BLOCKS);
     let blocks = arena.blocks().to_vec();
     let fill = Client::from_arena(arena, &SEED);
     let root = fill.arena_root();
@@ -484,6 +484,17 @@ fn step_zero_with_a_previous_block_is_rejected() {
         answer
     });
     assert_rejected(r, "bad previous state");
+}
+
+#[test]
+fn hold_step_after_the_first_without_its_previous_block_is_rejected() {
+    let r = verdict(Reads::Honest, honest_commit, |t, c| {
+        let mut answer = honest_answer(t, c);
+        let k = c.iter().position(|&j| j == 1023).unwrap();
+        answer.steps[k].before = None;
+        reprove(t, answer)
+    });
+    assert_rejected(r, "macro-round 0: step 1023: bad previous state");
 }
 
 #[test]

@@ -5,7 +5,8 @@
 <body>
 <p><a href="./">← PoMT</a></p>
 <h3>Замер заполнения</h3>
-<p>Не блокируйте экран. Займёт около минуты, отчёт уйдёт на сервер сам.</p>
+<p>Шаги протокола: первый и второй проход заполнения, шаг удержания. Не блокируйте экран. Отчёт уйдёт на сервер сам.</p>
+<label>Массив: <select id="size"><option value="22" selected>256 МБ</option><option value="23">512 МБ</option><option value="24">1 ГБ</option></select></label>
 <button id="start">Запустить</button>
 <pre id="out"></pre>
 <script type="module">
@@ -21,35 +22,32 @@ document.getElementById("start").onclick = async () => {
     const bytes = await (await fetch("./proto.wasm")).arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, { env: { host_now_ms: () => performance.now(), host_hash_groups: () => 0 } });
     const api = instance.exports;
-    const logBlocks = 22;
+    const logBlocks = Number(document.getElementById("size").value);
+    const nodes = 2 ** logBlocks / 4;
     let t0 = performance.now();
-    api.pow_fill(logBlocks);
-    log(`массив 256 МБ подготовлен за ${((performance.now() - t0) / 1000).toFixed(2)} с`);
-    const steps = 262144;
-    const cases = [
-      ["без чтений (только перемешивание)", 0, 0],
-      ["8 чтений из 64 КБ (в кэше)", 8, 1024],
-      ["1 чтение по всему массиву", 1, 0],
-      ["2 чтения по всему массиву", 2, 0],
-      ["4 чтения по всему массиву", 4, 0],
-      ["8 чтений по всему массиву", 8, 0],
-      ["8 чтений из 4 МБ", 8, 65536],
-      ["8 чтений из 32 МБ", 8, 524288],
-    ];
-    for (const [name, refs, span] of cases) {
+    api.pow_bench_arena(logBlocks);
+    log(`массив ${(64 * 2 ** logBlocks) / 1048576} МБ выделен за ${((performance.now() - t0) / 1000).toFixed(2)} с`);
+    const passes = [["проход 1 (8 чтений из прежних узлов)", 8, 0], ["проход 2 (4 чтения по всему массиву)", 4, 1]];
+    for (const [name, refs, wholeArena] of passes) {
       await pause();
-      api.pow_sweep_bench(steps / 8, refs, span);
-      const runs = [];
-      for (let rep = 0; rep < 3; rep++) {
-        t0 = performance.now();
-        api.pow_sweep_bench(steps, refs, span);
-        runs.push((performance.now() - t0) * 1e6 / steps);
-        await pause();
-      }
-      runs.sort((a, b) => a - b);
-      log(`${name.padEnd(36)} ${runs[1].toFixed(0)} нс/шаг (мин ${runs[0].toFixed(0)}, макс ${runs[2].toFixed(0)})`);
+      t0 = performance.now();
+      api.pow_bench_fill_pass(refs, wholeArena);
+      const ms = performance.now() - t0;
+      log(`${name.padEnd(38)} ${(ms * 1e6 / nodes).toFixed(0)} нс/шаг, ${(ms / 1000).toFixed(2)} с`);
     }
-    api.pow_free();
+    const steps = 262144;
+    await pause();
+    api.pow_bench_hold_steps(steps / 8, 8);
+    const runs = [];
+    for (let rep = 0; rep < 3; rep++) {
+      t0 = performance.now();
+      api.pow_bench_hold_steps(steps, 8);
+      runs.push((performance.now() - t0) * 1e6 / steps);
+      await pause();
+    }
+    runs.sort((a, b) => a - b);
+    log(`${"удержание (8 чтений по всему массиву)".padEnd(38)} ${runs[1].toFixed(0)} нс/шаг (мин ${runs[0].toFixed(0)}, макс ${runs[2].toFixed(0)})`);
+    api.pow_bench_free();
     log("ГОТОВО");
   } catch (e) {
     log("ОШИБКА " + e);

@@ -9,7 +9,7 @@ use proto::protocol::{
     Answer, Client, Commitment, LeafOpening, RoundPlan, StepProof, TreeProofs, TreeSide, collect_claims, lines_to_node,
     write_window, written_before,
 };
-use proto::{Block, Seed, SessionLabels, State, read_session_labels, fill_arena, plan_step_core, state_after_write};
+use proto::{Block, Seed, SessionLabels, State, read_session_labels, generate_random_arena, plan_step_core, state_after_write};
 
 fn env(name: &str, default: f64) -> f64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -392,7 +392,7 @@ fn session(log_blocks: u32, salt: u64, honest: bool, defer_ms: f64, latency_ms: 
     let cfg = prod_config();
     cfg.validate(bc).unwrap();
     let p = cfg.params(bc);
-    let arena = fill_arena(&seed, log_blocks);
+    let arena = generate_random_arena(&seed, log_blocks);
     let id: [u8; 64] = std::array::from_fn(|b| seed[b % 32] ^ b as u8);
     let blocks = arena.blocks().to_vec();
     let fill = Client::from_arena(arena, &id);

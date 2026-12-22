@@ -92,23 +92,29 @@ fn hold_config() -> HoldConfig {
 fn check_production_floor(c: &Config) -> Result<(), String> {
     let h = &c.hold;
     h.validate(c.block_count)?;
+    if c.checks > 16 {
+        return Err("CHECKS may not exceed 16".to_string());
+    }
     let default_period_ms = 2.6 * 4096.0 * 2250e-6 + 80.0 / 32.0;
     let weak = [
-        ("CHECKS", c.checks < 3 || c.checks > 16),
+        ("CHECKS", c.checks < 3),
+        ("FILL_CHUNKS", c.fill_chunks < 16),
         ("WINDOW_MIN_MS", h.window_min_ms > 100.0),
         (
             "PERIOD_MS, HOLD_PACE_PERCENT, SESSION_SLOWEST_NS or HOLD_OVERHEAD_MS",
-            h.period_ms / h.mini_steps as f64 > 2.0 * default_period_ms / 4096.0,
+            h.period_ms / h.mini_steps as f64 > default_period_ms / 4096.0 * (1.0 + 1e-9),
         ),
-        ("MACRO_STEPS", h.macro_steps > 2 * 131_072),
+        ("MINI_STEPS", h.mini_steps > 4096),
+        ("MACRO_STEPS", h.macro_steps > 131_072),
+        ("MAX_IN_FLIGHT", h.max_in_flight > 64),
         ("WARMUP_TAGS", h.warmup_tags > 64),
-        ("ANSWER_MS", c.answer_ms > 2 * 2000 || h.answer_ms > 2.0 * 2000.0),
-        ("SLACK_MS", c.slack_ms > 2 * 300),
-        ("SWEEP_STEP_NS", c.sweep_step_ns > 2 * 8000),
-        ("SWEEP_SLOWEST_NS", c.sweep_slowest_ns > 2 * 4800),
-        ("PACE_PERCENT", c.pace_percent > 2 * 130),
-        ("PACE_ROUND_MS", c.pace_round_ms > 2 * 250),
-        ("PACE_BUDGET_MS", c.pace_budget_ms > 2 * 3000),
+        ("ANSWER_MS", c.answer_ms > 2000 || h.answer_ms > 2000.0),
+        ("SLACK_MS", c.slack_ms > 300),
+        ("SWEEP_STEP_NS", c.sweep_step_ns > 8000),
+        ("SWEEP_SLOWEST_NS", c.sweep_slowest_ns > 4800),
+        ("PACE_PERCENT", c.pace_percent > 130),
+        ("PACE_ROUND_MS", c.pace_round_ms > 250),
+        ("PACE_BUDGET_MS", c.pace_budget_ms > 3000),
         ("HOLD_RANDOM_CHECKS", h.random_checks < 7),
         ("FEE", h.fee_per_s < 1.0),
         ("WINDOW_MAX_MS", h.window_max_ms > 300.0),

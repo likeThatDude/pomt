@@ -10,7 +10,7 @@ use proto::protocol::{
     write_window, written_before,
 };
 use proto::wire::{ClientMessage, decode_client, encode_client};
-use proto::{Arena, Block, Node, ReadRange, RoundKeys, RoundNumber, SessionId, SessionLabels, State, StepKind, read_session_labels, fill_arena, plan_step_core, round_keys, round_start_state, state_after_node};
+use proto::{Arena, Block, Node, ReadRange, RoundKeys, RoundNumber, SessionId, SessionLabels, State, StepKind, read_session_labels, generate_random_arena, plan_step_core, round_keys, round_start_state, state_after_node};
 use proto::protocol::lines_to_node;
 
 const BLOCKS: u64 = 3000;
@@ -72,6 +72,8 @@ struct Attacker {
     publish_writes: bool,
     tamper_block: Option<u64>,
     garbage_window: bool,
+    keep_first_step: bool,
+    unlinked_step: Option<u32>,
     substitute_reads: bool,
     forge_line: Option<(u32, usize)>,
     chain: Option<Chain>,
@@ -92,6 +94,8 @@ impl Attacker {
             publish_writes: false,
             tamper_block: None,
             garbage_window: false,
+            keep_first_step: false,
+            unlinked_step: None,
             substitute_reads: false,
             forge_line: None,
             chain: None,
@@ -196,7 +200,7 @@ impl Attacker {
     fn publish_garbage_window(&mut self) {
         let last = self.plan.steps - 1;
         let l = self.lines();
-        for j in 0..last {
+        for j in self.keep_first_step as u32..last {
             let w = self.plan.kind.write_position(j, BLOCKS);
             for k in 0..l {
                 let garbage = [((j as usize * l + k) % 251) as u8 + 1; 64];
@@ -262,7 +266,7 @@ impl Attacker {
                     },
                     |w, len| Some(lines_to_node(self.value_lines(w, len, j))),
                 );
-                let previous = if j == 0 { None } else { Some(self.plan.kind.write_position(j - 1, BLOCKS)) };
+                let previous = if j == 0 || self.unlinked_step == Some(j) { None } else { Some(self.plan.kind.write_position(j - 1, BLOCKS)) };
                 StepProof {
                     index: j,
                     before: previous.map(|p| self.opening(TreeSide::New, p / LEAF_BLOCKS as u64)),
@@ -430,7 +434,7 @@ fn next_round_cannot_start_before_previous_is_verified() -> () {
 #[test]
 fn precomputed_arena_instead_of_fill_is_rejected() -> () {
     let mut server = new_server();
-    let mut client = Client::from_arena(fill_arena(&[9u8; 32], 12), &server.seed());
+    let mut client = Client::from_arena(generate_random_arena(&[9u8; 32], 12), &server.seed());
     let challenge = challenge_for(0);
     assert!(run_client_round(&mut client, &mut server, &challenge, &challenge).is_err());
 }
@@ -758,6 +762,32 @@ fn answer_repeating_one_step_for_all_checks_is_rejected() -> () {
 #[test]
 fn answer_with_fewer_steps_than_checks_is_rejected() -> () {
     assert!(garbage_round_answered_with(|_, _| Vec::new()).is_err());
+}
+
+#[test]
+fn fill_answer_with_only_the_two_forced_steps_over_a_garbage_round_is_rejected() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    attacker.garbage_window = true;
+    attacker.keep_first_step = true;
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
+    assert_eq!(&checks.steps[..2], &[0, plan.steps - 1]);
+    let answer = attacker.answer(&Checks { steps: vec![0, plan.steps - 1] });
+    assert_eq!(server.verify(&answer), Err("answer does not match checks".to_string()));
+}
+
+#[test]
+fn fill_step_after_the_first_without_its_previous_node_is_rejected() -> () {
+    let mut server = new_server();
+    let mut attacker = honest_attacker(&server.seed());
+    let challenge = challenge_for(0);
+    let plan = server.begin_round(&challenge).unwrap();
+    attacker.unlinked_step = Some(plan.steps - 1);
+    let checks = server.accept_commitment(attacker.compute_round(&plan, &challenge), 16);
+    let answer = attacker.answer(&checks);
+    assert_eq!(server.verify(&answer), Err(format!("step {}: bad previous state", plan.steps - 1)));
 }
 
 fn fail_fill_round(client: &mut Client, server: &mut ServerSession, round: u32) -> Result<(), String> {
