@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
-use proto::{Seed, SessionId};
+use proto::{ReadRange, Seed, SessionId, StepKind};
 use proto::driver::{ClientDriver, DriverOutcome};
 use proto::hold::HoldClient;
 use proto::hold_server::HoldConfig;
@@ -52,6 +52,7 @@ fn config(hold_ms: f64, schedule: Option<Schedule>) -> PipelineConfig {
         checks: 8,
         slack_ms: SLACK_MS,
         sweep_step_ns: 8000.0,
+        first_round_step_ns: 8000.0,
         answer_ms: ANSWER_MS,
         schedule,
         fill_round_ms: None,
@@ -978,6 +979,77 @@ fn without_page_parameters_the_server_settings_stay() {
     let timed = play_timed(&mut server, &mut client, 0.0, |_| 0.0);
     assert!(server.accepted(), "{:?}", server.outcome());
     assert!(timed.statuses.iter().all(|s| s.window_ms == WINDOW_MAX_MS as u16 || s.window_ms == WINDOW_MIN_MS as u16));
+}
+
+const FIRST_ROUND_STEP_NS: f64 = 1_000_000.0;
+const ORDINARY_STEP_NS: f64 = 100_000.0;
+const FIRST_ROUND_DEADLINE_MS: f64 = SLACK_MS + 256.0;
+const ORDINARY_DEADLINE_MS: f64 = SLACK_MS + 25.6;
+
+fn first_round_config() -> PipelineConfig {
+    let mut settings = config(1000.0, None);
+    settings.first_round_step_ns = FIRST_ROUND_STEP_NS;
+    settings.sweep_step_ns = ORDINARY_STEP_NS;
+    settings
+}
+
+fn issued_fill_rounds(settings: PipelineConfig, tag: u8) -> Vec<(NextRound, f64)> {
+    let (mut server, mut client) = pair_from(settings, tag);
+    let mut issued = Vec::new();
+    let mut now = 0.0;
+    let mut inbox: VecDeque<ToClient> = server.handle(ready(), now).into();
+    while let Some(message) = inbox.pop_front() {
+        if let ToClient::Start(n) | ToClient::ChecksAndNext { next: Some(n), .. } = &message {
+            issued.push((*n, n.deadline_at - now));
+        }
+        if matches!(message, ToClient::Mini { .. }) {
+            break;
+        }
+        for reply in client.on_message(&message) {
+            now += 1.0;
+            inbox.extend(server.handle(reply, now));
+        }
+    }
+    assert_eq!(issued.len(), FILL_ROUNDS as usize, "{:?}", server.outcome());
+    assert!(issued.iter().all(|(n, _)| n.plan.steps == 256));
+    issued
+}
+
+#[test]
+fn only_the_first_fill_round_gets_the_first_round_step() {
+    let issued = issued_fill_rounds(first_round_config(), 40);
+    let first_pass = &issued[..FILL_ROUNDS as usize / 2];
+    assert!(matches!(first_pass[0].0.plan.kind, StepKind::Sweep { start: 0, read_range: ReadRange::EarlierNodes, .. }));
+    assert!((first_pass[0].1 - FIRST_ROUND_DEADLINE_MS).abs() < 1e-6, "round 0 deadline {} ms", first_pass[0].1);
+    for (n, deadline) in &first_pass[1..] {
+        assert!((deadline - ORDINARY_DEADLINE_MS).abs() < 1e-6, "round {} deadline {deadline} ms", n.round);
+    }
+}
+
+#[test]
+fn first_round_of_the_second_pass_gets_the_ordinary_step() {
+    let issued = issued_fill_rounds(first_round_config(), 41);
+    let second_pass = &issued[FILL_ROUNDS as usize / 2..];
+    assert!(matches!(second_pass[0].0.plan.kind, StepKind::Sweep { start: 0, read_range: ReadRange::AllNodes, .. }));
+    for (n, deadline) in second_pass {
+        assert!((deadline - ORDINARY_DEADLINE_MS).abs() < 1e-6, "round {} deadline {deadline} ms", n.round);
+    }
+}
+
+#[test]
+fn first_round_commit_after_the_ordinary_deadline_passes_and_the_second_round_as_late_fails() {
+    let late_ms = ORDINARY_DEADLINE_MS + 10.0;
+    let (mut server, mut client) = pair_from(first_round_config(), 42);
+    let Some(ToClient::Start(first)) = server.handle(ready(), 0.0).pop() else { panic!("no first round") };
+    let reply = server.handle(commit_for(&mut client, &first), late_ms);
+    let Some(ToClient::ChecksAndNext { round: 0, checks, next: Some(second) }) = reply.into_iter().next() else {
+        panic!("first round commit refused: {:?}", server.outcome())
+    };
+    let answer = client.fill().answer(&checks);
+    assert!(server.handle(ClientMessage::Answer { round: 0, answer }, late_ms + 1.0).is_empty());
+    let reply = server.handle(commit_for(&mut client, &second), late_ms + late_ms);
+    assert_eq!(done_accepted(&reply), Some(false));
+    assert_eq!(failure(&server), "round 1: commitment deadline missed");
 }
 
 fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {

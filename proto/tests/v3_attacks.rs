@@ -24,6 +24,7 @@ fn config() -> PipelineConfig {
         checks: 3,
         slack_ms: 1000.0,
         sweep_step_ns: 12000.0,
+        first_round_step_ns: 12000.0,
         answer_ms: 2000.0,
         schedule: None,
         fill_round_ms: None,

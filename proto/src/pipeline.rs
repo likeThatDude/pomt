@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::hold_server::{HoldConfig, HoldServer};
 use crate::protocol::{Checks, RoundPlan, ServerSession, SweepPlan};
 use crate::wire::{ClientMessage, HoldShape, HoldStatus, PROTOCOL_VERSION, RoundChallenge, ServerMessage};
-use crate::{RoundNumber, Seed, SessionId, StepKind};
+use crate::{ReadRange, RoundNumber, Seed, SessionId, StepKind};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Schedule {
@@ -20,6 +20,7 @@ pub struct PipelineConfig {
     pub checks: usize,
     pub slack_ms: f64,
     pub sweep_step_ns: f64,
+    pub first_round_step_ns: f64,
     pub answer_ms: f64,
     pub schedule: Option<Schedule>,
     pub fill_round_ms: Option<f64>,
@@ -241,7 +242,11 @@ impl PipelineServer {
     fn issue(&mut self, now: f64) -> NextRound {
         let plan = self.session.next_plan();
         let config = &self.config;
-        let compute_ms = config.sweep_step_ns * plan.steps as f64 / 1e6;
+        let step_ns = match plan.kind {
+            StepKind::Sweep { start: 0, read_range: ReadRange::EarlierNodes, .. } => config.first_round_step_ns,
+            _ => config.sweep_step_ns,
+        };
+        let compute_ms = step_ns * plan.steps as f64 / 1e6;
         let mut deadline_at = now + config.fill_round_ms.unwrap_or(config.slack_ms + compute_ms);
         if let Some(schedule) = config.schedule {
             self.planned_ms += schedule.pace_factor * schedule.sweep_step_ns * plan.steps as f64 / 1e6 + schedule.round_ms;
